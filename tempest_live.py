@@ -14,7 +14,14 @@ sondas para sintonizar solo el mejor, igual que la automatización.
 Uso:
   python3 tempest_live.py --mode 1920x1080@60            # ventana en vivo
   python3 tempest_live.py --mode 1920x1080@60 --freq 445.5
+  python3 tempest_live.py --scan-only                    # lista canales
+  python3 tempest_live.py --harmonic 3                   # canal x3 del escaneo
   python3 tempest_live.py --synthetic --seconds 6        # sin hardware
+
+En el panel: «Escanear armónicos» llena la lista de canales con su
+puntaje; seleccionar una fila (o doble clic) sintoniza ese canal en
+vivo, y con el video corriendo la misma selección cambia de canal sin
+detener la sesión.
 
 Solo para medir emanaciones de tu propio equipo.
 """
@@ -50,6 +57,10 @@ class ConfigLive:
     invert: bool = False
     force_weak: bool = False
     device_index: int | None = None
+    # Canal elegido por el usuario desde la lista del escaneo (xN). Si se
+    # fija, el escaneo sintoniza ese armónico aunque no sea el mejor y
+    # aunque puntúe débil: la selección manual manda.
+    armonico_seleccionado: int | None = None
 
 
 class MotorLive:
@@ -91,6 +102,15 @@ class MotorLive:
         with self._lock:
             return len(self._buf) >= self.max_bytes * 0.6
 
+    def reiniciar(self):
+        """Vacía la ventana al cambiar de canal: nada del canal anterior
+        debe mezclarse en la imagen del nuevo, y el periodo de línea se
+        refina de nuevo."""
+        with self._lock:
+            self._buf.clear()
+        self._spl = None
+        self._desde_refino = 0
+
     def procesar(self):
         with self._lock:
             datos = bytes(self._buf)
@@ -119,14 +139,70 @@ class MotorLive:
             "ancho_efectivo": int(img.shape[1]), "imagen": self.imagenes}
 
 
-def elegir_frecuencia(cfg, log=lambda m: None, cancel=None):
-    """Detección de dongle (+ barrido de armónicos si auto_harmonic).
+def ordenar_candidatos(candidatos):
+    """Canales del escaneo para mostrar/seleccionar: mejor puntaje primero,
+    los que dieron error al final (siguen visibles, no seleccionables)."""
+    validos = sorted((c for c in candidatos if c.puntaje_db is not None),
+                     key=lambda c: c.puntaje_db, reverse=True)
+    fallidos = [c for c in candidatos if c.puntaje_db is None]
+    return validos + fallidos
 
-    Devuelve (binario, freq_mhz, dongle_info, candidatos).
+
+def mejor_candidato(candidatos):
+    validos = [c for c in candidatos if c.puntaje_db is not None]
+    return max(validos, key=lambda c: c.puntaje_db) if validos else None
+
+
+def elegir_candidato(candidatos, armonico_seleccionado=None,
+                     force_weak=False):
+    """Canal a sintonizar desde un escaneo ya hecho.
+
+    Sin selección: el mejor puntaje, abortando si todos son débiles salvo
+    force_weak. Con selección manual (el usuario tocó una fila): ese
+    canal, aunque no sea el mejor ni supere el umbral — manda el usuario.
     """
-    dongle = auto.detectar_dongle(cfg.rtl_sdr_path, fs=cfg.fs,
-                                  gain=cfg.gain, freq_mhz=cfg.freq_mhz,
-                                  cancel=cancel)
+    validos = [c for c in candidatos if c.puntaje_db is not None]
+    if not validos:
+        raise auto.AutoError("Ninguna sonda produjo datos; revisa antena y "
+                             "que el dongle no esté ocupado.")
+    if armonico_seleccionado is not None:
+        for cand in candidatos:
+            if cand.armonico == int(armonico_seleccionado):
+                if cand.puntaje_db is None:
+                    raise auto.AutoError(
+                        f"El canal x{cand.armonico} ({cand.freq_mhz:.1f} MHz) "
+                        f"no se pudo sondear: {cand.error or 'sin datos'}. "
+                        "Elige otro canal de la lista o reescanea.")
+                return cand
+        raise auto.AutoError(
+            f"El canal x{armonico_seleccionado} no está en el escaneo "
+            f"(canales: {', '.join('x' + str(c.armonico) for c in candidatos)}). "
+            "Reescanea o elige uno de la lista.")
+    elegido = max(validos, key=lambda c: c.puntaje_db)
+    if elegido.puntaje_db < auto.UMBRAL_SENAL_DB and not force_weak:
+        raise auto.AutoError(
+            f"Señal débil en todos los armónicos (mejor x{elegido.armonico} "
+            f"{elegido.freq_mhz:.1f} MHz, {elegido.puntaje_db:.1f} dB). "
+            "Acerca la antena al cable HDMI e imagen quieta de alto "
+            "contraste, activa «continuar aunque sea débil» o selecciona "
+            "un canal de la lista para verlo igual.")
+    return elegido
+
+
+def escanear_canales(cfg, log=lambda m: None, cancel=None, detectar=None,
+                     capturar=None, puntuar=None):
+    """Escaneo de canales: detecta el dongle y sondea cada armónico.
+
+    No sintoniza nada en vivo: devuelve (binario, dongle, candidatos) con
+    puntaje por canal para que el usuario seleccione cuál ver. detectar/
+    capturar/puntuar son inyectables en pruebas.
+    """
+    if detectar is not None:
+        dongle = detectar()
+    else:
+        dongle = auto.detectar_dongle(cfg.rtl_sdr_path, fs=cfg.fs,
+                                      gain=cfg.gain, freq_mhz=cfg.freq_mhz,
+                                      cancel=cancel)
     if not dongle.get("disponible"):
         raise auto.AutoError("Dongle no disponible: "
                              + (dongle.get("error") or "sin detalle"))
@@ -135,113 +211,208 @@ def elegir_frecuencia(cfg, log=lambda m: None, cancel=None):
             f"{dongle['binario']} como fallback.")
     log("✓ Dongle: " + (dongle.get("dispositivos") or ["RTL-SDR"])[0])
     binario = dongle["binario"]
-    if not cfg.auto_harmonic:
-        return binario, cfg.freq_mhz, dongle, []
     candidatos = auto.candidatos_armonicos(cfg.mode, cfg.max_harmonics)
     muestras = int(cfg.probe_seconds * cfg.fs)
     with tempfile.TemporaryDirectory(prefix="tempest-live-") as tmp:
         for cand in candidatos:
             if cancel is not None and cancel.is_set():
-                raise auto.AutoCancelado("Cancelado durante el barrido.")
+                raise auto.AutoCancelado("Cancelado durante el escaneo.")
             ruta = os.path.join(tmp, f"x{cand.armonico}.iq")
             try:
-                auto._capturar_subprocess(binario, cand.freq_mhz, cfg.fs,
-                                          cfg.gain, muestras, ruta,
-                                          cfg.device_index, cancel)
-                puntaje, sat, _ = auto.puntuar_iq(ruta, cfg.fs, cfg.mode)
+                if capturar is not None:
+                    capturar(binario, cand.freq_mhz, muestras, ruta)
+                else:
+                    auto._capturar_subprocess(
+                        binario, cand.freq_mhz, cfg.fs, cfg.gain, muestras,
+                        ruta, cfg.device_index, cancel)
+                if puntuar is not None:
+                    puntaje, sat = puntuar(ruta, cand)
+                else:
+                    puntaje, sat, _ = auto.puntuar_iq(ruta, cfg.fs, cfg.mode)
                 cand.puntaje_db = round(puntaje, 2)
                 cand.saturacion = round(sat, 4)
-                log(f"  sonda x{cand.armonico} {cand.freq_mhz:.2f} MHz → "
+                log(f"  canal x{cand.armonico} {cand.freq_mhz:.2f} MHz → "
                     f"{puntaje:.1f} dB")
             except auto.AutoCancelado:
                 raise
             except Exception as exc:  # noqa: BLE001 - sonda fallida
                 cand.error = str(exc)
-                log(f"  sonda x{cand.armonico} → error: {exc}")
-    validos = [c for c in candidatos if c.puntaje_db is not None]
-    if not validos:
-        raise auto.AutoError("Ninguna sonda produjo datos; revisa antena y "
-                             "que el dongle no esté ocupado.")
-    elegido = max(validos, key=lambda c: c.puntaje_db)
-    if elegido.puntaje_db < auto.UMBRAL_SENAL_DB and not cfg.force_weak:
-        raise auto.AutoError(
-            f"Señal débil en todos los armónicos (mejor x{elegido.armonico} "
-            f"{elegido.freq_mhz:.1f} MHz, {elegido.puntaje_db:.1f} dB). "
-            "Acerca la antena al cable HDMI e imagen quieta de alto "
-            "contraste, o activa «continuar aunque sea débil».")
-    log(f"✓ En vivo en x{elegido.armonico} · {elegido.freq_mhz:.2f} MHz "
-        f"({elegido.puntaje_db:.1f} dB)")
+                log(f"  canal x{cand.armonico} → error: {exc}")
+    return binario, dongle, candidatos
+
+
+def elegir_frecuencia(cfg, log=lambda m: None, cancel=None):
+    """Detección de dongle (+ escaneo de canales si auto_harmonic o si el
+    usuario seleccionó un canal).
+
+    Devuelve (binario, freq_mhz, dongle_info, candidatos). Con
+    armonico_seleccionado sintoniza ese canal del escaneo; sin él, el
+    mejor. Sin escaneo devuelve candidatos=[] y la frecuencia manual.
+    """
+    if not cfg.auto_harmonic and cfg.armonico_seleccionado is None:
+        dongle = auto.detectar_dongle(cfg.rtl_sdr_path, fs=cfg.fs,
+                                      gain=cfg.gain, freq_mhz=cfg.freq_mhz,
+                                      cancel=cancel)
+        if not dongle.get("disponible"):
+            raise auto.AutoError("Dongle no disponible: "
+                                 + (dongle.get("error") or "sin detalle"))
+        if dongle.get("fallback_desde"):
+            log(f"⚠ {dongle['fallback_desde']} no funcionó; usando "
+                f"{dongle['binario']} como fallback.")
+        log("✓ Dongle: " + (dongle.get("dispositivos") or ["RTL-SDR"])[0])
+        return dongle["binario"], cfg.freq_mhz, dongle, []
+    binario, dongle, candidatos = escanear_canales(cfg, log=log,
+                                                   cancel=cancel)
+    elegido = elegir_candidato(candidatos, cfg.armonico_seleccionado,
+                               cfg.force_weak)
+    if cfg.armonico_seleccionado is not None:
+        log(f"✓ Canal seleccionado x{elegido.armonico} · "
+            f"{elegido.freq_mhz:.2f} MHz ({elegido.puntaje_db:.1f} dB)")
+    else:
+        log(f"✓ En vivo en x{elegido.armonico} · {elegido.freq_mhz:.2f} MHz "
+            f"({elegido.puntaje_db:.1f} dB)")
     return binario, elegido.freq_mhz, dongle, candidatos
 
 
 class SesionLive:
     """Hilos lector (rtl_sdr → búfer) + procesador (búfer → imágenes).
 
-    on_frame(imagen_uint8, stats) y on_status(mensaje) se llaman desde
-    hilos: la GUI debe pasarlos por su cola. stop() termina rtl_sdr.
+    on_frame(imagen_uint8, stats), on_status(mensaje), on_error(mensaje) y
+    on_scan(candidatos, freq_actual_mhz) se llaman desde hilos: la GUI
+    debe pasarlos por su cola. stop() termina rtl_sdr.
+
+    cambiar_canal(freq_mhz, armonico) con el video corriendo: reinicia
+    solo rtl_sdr en la nueva frecuencia y vacía la ventana; la sesión, el
+    procesador y la ventana del panel siguen sin detenerse.
     """
 
     def __init__(self, cfg, on_frame, on_status=lambda m: None,
-                 on_error=lambda m: None):
+                 on_error=lambda m: None, on_scan=None):
         self.cfg = cfg
         self.on_frame = on_frame
         self.on_status = on_status
         self.on_error = on_error
+        self.on_scan = on_scan or (lambda candidatos, freq: None)
         self.motor = MotorLive(cfg.mode, cfg.fs, cfg.frames,
                                cfg.window_seconds, cfg.invert)
         self.cancel = threading.Event()
         self.proc = None
+        self.binario = ""
         self.freq_mhz = cfg.freq_mhz
+        self.armonico_actual = cfg.armonico_seleccionado
+        self.candidatos = []
         self.dongle = {}
         self._hilos = []
+        self._generacion = 0        # sube en cada cambio de canal
+        self._lock_canal = threading.Lock()
+
+    @property
+    def en_vivo(self):
+        return self.proc is not None and not self.cancel.is_set()
 
     def start(self):
         hilo = threading.Thread(target=self._arrancar, daemon=True)
         hilo.start()
         self._hilos.append(hilo)
 
+    def _lanzar_proceso(self, freq):
+        """Arranca rtl_sdr en flujo a `freq` y su hilo lector."""
+        cfg = self.cfg
+        cmd = [self.binario]
+        if cfg.device_index is not None:
+            cmd += ["-d", str(int(cfg.device_index))]
+        cmd += ["-f", str(int(round(freq * 1e6))), "-s", str(int(cfg.fs)),
+                "-g", str(int(cfg.gain)), "-"]
+        self._generacion += 1
+        generacion = self._generacion
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=(os.name == "posix"))
+        lector = threading.Thread(target=self._leer,
+                                  args=(self.proc, generacion), daemon=True)
+        lector.start()
+        self._hilos.append(lector)
+        return self.proc
+
     def _arrancar(self):
         cfg = self.cfg
         try:
             self.on_status("Detectando dongle…")
-            binario, freq, dongle, _ = elegir_frecuencia(
+            binario, freq, dongle, candidatos = elegir_frecuencia(
                 cfg, log=self.on_status, cancel=self.cancel)
-            self.freq_mhz, self.dongle = freq, dongle
+            self.binario, self.freq_mhz, self.dongle = binario, freq, dongle
+            self.candidatos = candidatos
+            elegido = next((c for c in candidatos
+                            if abs(c.freq_mhz - freq) < 0.01), None)
+            self.armonico_actual = elegido.armonico if elegido else None
+            if candidatos:
+                self.on_scan(candidatos, freq)
             if self.cancel.is_set():
                 return
-            cmd = [binario]
-            if cfg.device_index is not None:
-                cmd += ["-d", str(int(cfg.device_index))]
-            cmd += ["-f", str(int(round(freq * 1e6))), "-s", str(int(cfg.fs)),
-                    "-g", str(int(cfg.gain)), "-"]
             self.on_status(f"En vivo: {freq:.2f} MHz · {cfg.mode} · "
                            f"{cfg.frames} cuadros/imagen")
-            self.proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=(os.name == "posix"))
+            with self._lock_canal:
+                self._lanzar_proceso(freq)
         except Exception as exc:  # noqa: BLE001 - se reporta a la GUI
             if not self.cancel.is_set():
                 self.on_error(str(exc))
             return
-        lector = threading.Thread(target=self._leer, daemon=True)
         procesador = threading.Thread(target=self._procesar, daemon=True)
-        lector.start()
         procesador.start()
-        self._hilos += [lector, procesador]
+        self._hilos.append(procesador)
 
-    def _leer(self):
+    def cambiar_canal(self, freq_mhz, armonico=None):
+        """Sintoniza otro canal del escaneo sin detener la sesión.
+
+        Devuelve True si el cambio se hizo. Si la sesión aún no está en
+        vivo (sin binario/proceso) devuelve False: ahí la selección se
+        aplica al arrancar (freq manual o armonico_seleccionado).
+        """
+        freq = float(freq_mhz)
+        with self._lock_canal:
+            if self.cancel.is_set() or not self.binario or self.proc is None:
+                return False
+            if abs(freq - self.freq_mhz) < 0.001:
+                self.armonico_actual = armonico
+                return True
+            viejo, self.proc = self.proc, None
+            self._generacion += 1  # el lector viejo ya no reporta error
+            if viejo is not None:
+                auto._terminar(viejo)
+            self.motor.reiniciar()
+            self.freq_mhz = freq
+            self.armonico_actual = armonico
+            self.cfg.freq_mhz = freq
+            self.cfg.armonico_seleccionado = armonico
+            try:
+                self._lanzar_proceso(freq)
+            except Exception as exc:  # noqa: BLE001 - se reporta a la GUI
+                self.on_error(f"No se pudo cambiar al canal "
+                              f"{freq:.2f} MHz: {exc}")
+                return False
+        etiqueta = f"x{armonico} · " if armonico else ""
+        self.on_status(f"Cambiando a canal {etiqueta}{freq:.2f} MHz… "
+                       "el video sigue en vivo.")
+        if self.candidatos:
+            self.on_scan(self.candidatos, freq)
+        return True
+
+    def _leer(self, proc, generacion):
         try:
             while not self.cancel.is_set():
-                datos = self.proc.stdout.read(262144)
+                datos = proc.stdout.read(262144)
                 if not datos:
                     break
-                self.motor.push(datos)
+                if generacion == self._generacion:
+                    self.motor.push(datos)
         except (OSError, ValueError):
             pass
-        if not self.cancel.is_set():
+        # Solo el lector del canal vigente reporta fin de flujo; el del
+        # canal anterior muere por el cambio y no es un error.
+        if not self.cancel.is_set() and generacion == self._generacion:
             detalle = ""
             try:
-                detalle = self.proc.stderr.read().decode(
+                detalle = proc.stderr.read().decode(
                     "utf-8", "replace").strip().splitlines()[-1]
             except Exception:  # noqa: BLE001
                 pass
@@ -259,6 +430,7 @@ class SesionLive:
             if resultado is not None:
                 img, stats = resultado
                 stats["freq_mhz"] = self.freq_mhz
+                stats["armonico"] = self.armonico_actual
                 self.on_frame(img, stats)
             espera = self.cfg.interval_s - (time.time() - inicio)
             if espera > 0:
@@ -266,9 +438,11 @@ class SesionLive:
 
     def stop(self):
         self.cancel.set()
-        if self.proc is not None:
-            auto._terminar(self.proc)
-            self.proc = None
+        with self._lock_canal:
+            self._generacion += 1
+            if self.proc is not None:
+                auto._terminar(self.proc)
+                self.proc = None
 
 
 def _ventana_sintetica(cfg, segundos):
@@ -319,6 +493,10 @@ def main(argv=None):
     ap.add_argument("--freq", type=float, default=445.5,
                     help="MHz si no se usa barrido automático")
     ap.add_argument("--no-auto-harmonic", action="store_true")
+    ap.add_argument("--scan-only", action="store_true",
+                    help="escanea canales, lista puntajes y sale")
+    ap.add_argument("--harmonic", type=int, default=None,
+                    help="canal xN del escaneo a ver en vivo (selección)")
     ap.add_argument("--frames", type=int, default=45,
                     help="cuadros promediados por imagen (menos = más vivo)")
     ap.add_argument("--interval", type=float, default=0.4)
@@ -333,7 +511,28 @@ def main(argv=None):
                      gain=args.gain, freq_mhz=args.freq,
                      auto_harmonic=not args.no_auto_harmonic,
                      frames=args.frames, interval_s=args.interval,
-                     invert=args.invert, force_weak=args.force_weak)
+                     invert=args.invert, force_weak=args.force_weak,
+                     armonico_seleccionado=args.harmonic)
+    if args.scan_only:
+        try:
+            _, _, candidatos = escanear_canales(cfg, log=print)
+        except auto.AutoError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        mejor = mejor_candidato(candidatos)
+        print("\nCanales (selecciona con --harmonic N o en el panel):")
+        for cand in ordenar_candidatos(candidatos):
+            if cand.puntaje_db is None:
+                print(f"  x{cand.armonico:<3} {cand.freq_mhz:8.2f} MHz  "
+                      f"error: {cand.error}")
+            else:
+                marca = " ★ mejor" if mejor and cand is mejor else ""
+                debil = (" (débil)" if cand.puntaje_db < auto.UMBRAL_SENAL_DB
+                         else "")
+                print(f"  x{cand.armonico:<3} {cand.freq_mhz:8.2f} MHz  "
+                      f"{cand.puntaje_db:5.1f} dB{marca}{debil}"
+                      + (f"  {cand.nota}" if cand.nota else ""))
+        return 0
     if args.synthetic:
         _ventana_sintetica(cfg, args.seconds)
         return 0
@@ -349,6 +548,7 @@ def main(argv=None):
     vivo.auto_harmonic.set(cfg.auto_harmonic)
     vivo.invert.set(cfg.invert)
     vivo.force_weak.set(cfg.force_weak)
+    vivo.armonico_seleccionado = cfg.armonico_seleccionado
     app.after(300, vivo.start)
     app.mainloop()
     return 0

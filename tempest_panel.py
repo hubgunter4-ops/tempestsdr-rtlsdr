@@ -53,6 +53,8 @@ DEFAULT_SETTINGS = {
     "auto_keep_probes": False,
     "auto_force_weak": False,
     "live_frames": 45,
+    "live_freq_mhz": 445.5,
+    "live_harmonic": None,
 }
 
 
@@ -477,7 +479,15 @@ class ArmonicosPanel(PanelBase):
 
 
 class LivePanel(PanelBase):
-    """Reconstrucción en vivo: video continuo desde el flujo IQ."""
+    """Reconstrucción en vivo: video continuo desde el flujo IQ.
+
+    Selección de canal: «Escanear armónicos» sondea cada canal y llena
+    la lista con su puntaje (★ mejor). Seleccionar una fila y pulsar
+    «Ver en vivo en canal seleccionado» (o doble clic) sintoniza ese
+    canal; con el video ya corriendo, la misma selección cambia de
+    canal sin detener la sesión. Para reescanear hay que detener el
+    vivo primero: el dongle está ocupado transmitiendo el flujo.
+    """
 
     def __init__(self, master, app):
         super().__init__(master, app)
@@ -486,6 +496,10 @@ class LivePanel(PanelBase):
         self._photo = None
         self._ultima_img = None
         self._tiempos_frame = []
+        self.candidatos = []
+        self.armonico_seleccionado = s.get("live_harmonic")
+        self._scan_running = False
+        self._scan_cancel = threading.Event()
         ttk.Label(self, text="Reconstrucción en vivo (video continuo)",
                   font=("", 13, "bold")).grid(
             row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
@@ -496,7 +510,7 @@ class LivePanel(PanelBase):
         self.mode.set(s["mode"])
         self.mode.grid(row=1, column=1, sticky="w")
         ttk.Label(self, text="Frecuencia (MHz):").grid(row=1, column=2, sticky="e")
-        self.freq = tk.DoubleVar(value=s["freq_mhz"])
+        self.freq = tk.DoubleVar(value=s.get("live_freq_mhz", s["freq_mhz"]))
         ttk.Entry(self, textvariable=self.freq, width=12).grid(
             row=1, column=3, sticky="w")
 
@@ -521,50 +535,223 @@ class LivePanel(PanelBase):
                         variable=self.force_weak).grid(row=3, column=3, sticky="w")
 
         self.btn_start = ttk.Button(self, text="▶ Iniciar en vivo",
-                                    command=self.start)
-        self.btn_start.grid(row=4, column=1, pady=10, sticky="w")
+                                    command=lambda: self.start())
+        self.btn_start.grid(row=4, column=1, pady=(10, 4), sticky="w")
         self.btn_stop = ttk.Button(self, text="■ Detener", command=self.stop,
                                    state="disabled")
-        self.btn_stop.grid(row=4, column=2, pady=10, sticky="w")
+        self.btn_stop.grid(row=4, column=2, pady=(10, 4), sticky="w")
         self.btn_snap = ttk.Button(self, text="📸 Guardar foto",
                                    command=self.snapshot, state="disabled")
-        self.btn_snap.grid(row=4, column=3, pady=10, sticky="w")
+        self.btn_snap.grid(row=4, column=3, pady=(10, 4), sticky="w")
 
-        self.status = ttk.Label(self, text="Detenido. Al iniciar: detecta el "
-                                           "dongle, busca el armónico y el "
-                                           "video corre continuo.",
+        # --- Selección de canal desde el escaneo ---
+        self.btn_scan = ttk.Button(self, text="🔍 Escanear armónicos",
+                                   command=self.escanear)
+        self.btn_scan.grid(row=5, column=1, pady=4, sticky="w")
+        self.btn_canal = ttk.Button(
+            self, text="📺 Ver en vivo en canal seleccionado",
+            command=self.ver_canal_seleccionado, state="disabled")
+        self.btn_canal.grid(row=5, column=2, columnspan=2, pady=4, sticky="w")
+
+        self.tree = ttk.Treeview(
+            self, columns=("canal", "freq", "puntaje", "estado"),
+            show="headings", height=6, selectmode="browse")
+        for col, txt, width in [("canal", "Canal", 80),
+                                ("freq", "Frecuencia (MHz)", 150),
+                                ("puntaje", "Puntaje", 110),
+                                ("estado", "Estado", 320)]:
+            self.tree.heading(col, text=txt)
+            self.tree.column(col, width=width)
+        self.tree.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=4)
+        self.tree.bind("<Double-1>",
+                       lambda e: self.ver_canal_seleccionado())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._refrescar_boton_canal())
+        ttk.Label(self, text="Escanea, selecciona un canal de la lista y "
+                             "míralo en vivo (doble clic también). Con el "
+                             "video corriendo, seleccionar otro canal lo "
+                             "cambia sin detener la sesión.",
+                  foreground="#555", wraplength=620).grid(
+            row=7, column=0, columnspan=4, sticky="w")
+
+        self.status = ttk.Label(self, text="Detenido. Escanea los armónicos "
+                                           "y selecciona un canal, o inicia "
+                                           "en vivo y se sintoniza el mejor.",
                                 foreground="#555", wraplength=620)
-        self.status.grid(row=5, column=0, columnspan=4, sticky="w")
+        self.status.grid(row=8, column=0, columnspan=4, sticky="w")
         self.preview = ttk.Label(self, text="(sin señal todavía)",
                                  anchor="center", relief="groove")
-        self.preview.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=6)
-        self.rowconfigure(6, weight=1)
+        self.preview.grid(row=9, column=0, columnspan=4, sticky="nsew", pady=6)
+        self.rowconfigure(9, weight=1)
         self.columnconfigure(1, weight=1)
 
     @property
     def running(self):
         return self.sesion is not None
 
-    def start(self):
-        if self.sesion is not None:
-            return
+    def _cfg(self, canal=None):
         captura = self.app.panels.get("captura")
-        if captura is not None and (captura.proc is not None
-                                    or captura.auto_running):
+        return live.ConfigLive(
+            mode=self.mode.get(),
+            rtl_sdr_path=self.app.settings["rtl_sdr_path"],
+            fs=int(captura.fs.get()) if captura else self.app.settings["fs"],
+            gain=int(self.gain.get()),
+            freq_mhz=float(canal.freq_mhz if canal else self.freq.get()),
+            # Con canal ya escaneado se sintoniza directo, sin reescanear.
+            auto_harmonic=bool(self.auto_harmonic.get()) and canal is None,
+            frames=int(self.frames.get()),
+            invert=bool(self.invert.get()),
+            force_weak=bool(self.force_weak.get()),
+            armonico_seleccionado=(None if canal is not None
+                                   else self.armonico_seleccionado))
+
+    def _dongle_ocupado(self):
+        captura = self.app.panels.get("captura")
+        return captura is not None and (captura.proc is not None
+                                        or captura.auto_running)
+
+    # ------------------------------------------------------ escaneo
+    def escanear(self):
+        if self._scan_running:
+            return
+        if self.sesion is not None:
+            messagebox.showwarning(
+                "En vivo", "El video está corriendo y el dongle está "
+                           "ocupado. Selecciona otro canal de la lista "
+                           "para cambiar sin detener, o detén el vivo "
+                           "para reescanear.")
+            return
+        if self._dongle_ocupado():
             messagebox.showwarning(
                 "En vivo", "Hay una captura en curso usando el dongle; "
                            "detenla primero.")
             return
         try:
-            cfg = live.ConfigLive(
-                mode=self.mode.get(),
-                rtl_sdr_path=self.app.settings["rtl_sdr_path"],
-                fs=int(captura.fs.get()) if captura else self.app.settings["fs"],
-                gain=int(self.gain.get()), freq_mhz=float(self.freq.get()),
-                auto_harmonic=bool(self.auto_harmonic.get()),
-                frames=int(self.frames.get()),
-                invert=bool(self.invert.get()),
-                force_weak=bool(self.force_weak.get()))
+            cfg = self._cfg()
+        except Exception as exc:  # noqa: BLE001 - formulario
+            messagebox.showerror("En vivo", str(exc))
+            return
+        self._scan_running = True
+        self._scan_cancel = threading.Event()
+        self.btn_scan.config(state="disabled")
+        self.btn_start.config(state="disabled")
+        self.status.config(text="Escaneando canales: detectando dongle y "
+                                "sondeando cada armónico…")
+
+        def trabajo():
+            try:
+                _, _, candidatos = live.escanear_canales(
+                    cfg, log=lambda m: self.app.queue.put(("live_status", m)),
+                    cancel=self._scan_cancel)
+                self.app.queue.put(("live_scan", (candidatos, None)))
+            except Exception as exc:  # noqa: BLE001 - se reporta a la GUI
+                self.app.queue.put(("live_scan_error", str(exc)))
+
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def on_scan(self, payload):
+        candidatos, freq_actual = payload
+        self._scan_running = False
+        self.candidatos = list(candidatos)
+        mejor = live.mejor_candidato(self.candidatos)
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        seleccionar = None
+        for cand in live.ordenar_candidatos(self.candidatos):
+            if cand.puntaje_db is None:
+                puntaje, estado = "—", f"error: {cand.error or 'sin datos'}"
+            else:
+                puntaje = f"{cand.puntaje_db:.1f} dB"
+                partes = []
+                if mejor is not None and cand.armonico == mejor.armonico:
+                    partes.append("★ mejor")
+                if (freq_actual is not None
+                        and abs(cand.freq_mhz - freq_actual) < 0.01):
+                    partes.append("● en vivo")
+                    seleccionar = cand
+                if cand.puntaje_db < auto.UMBRAL_SENAL_DB:
+                    partes.append("débil")
+                if cand.nota:
+                    partes.append(cand.nota)
+                estado = " · ".join(partes)
+            iid = self.tree.insert(
+                "", "end", iid=f"x{cand.armonico}",
+                values=(f"x{cand.armonico}", f"{cand.freq_mhz:.2f}",
+                        puntaje, estado))
+            if seleccionar is None and mejor is not None \
+                    and cand.armonico == mejor.armonico:
+                seleccionar = cand
+        if seleccionar is not None:
+            self.tree.selection_set(f"x{seleccionar.armonico}")
+            self.tree.see(f"x{seleccionar.armonico}")
+        if self.sesion is None:
+            self.btn_scan.config(state="normal")
+            self.btn_start.config(state="normal")
+            if mejor is not None:
+                self.status.config(
+                    text=f"Escaneo listo: mejor canal x{mejor.armonico} · "
+                         f"{mejor.freq_mhz:.2f} MHz ({mejor.puntaje_db:.1f} dB). "
+                         "Selecciona un canal y pulsa «Ver en vivo en canal "
+                         "seleccionado» (o doble clic).")
+        self._refrescar_boton_canal()
+
+    def on_scan_error(self, msg):
+        self._scan_running = False
+        self.btn_scan.config(state="normal")
+        if self.sesion is None:
+            self.btn_start.config(state="normal")
+        self.status.config(text=f"Escaneo detenido: {msg}")
+        self.log(f"Escaneo de canales detenido: {msg}")
+
+    def _candidato_seleccionado(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        armonico = int(sel[0][1:])  # iid "xN"
+        return next((c for c in self.candidatos
+                     if c.armonico == armonico), None)
+
+    def _refrescar_boton_canal(self):
+        cand = self._candidato_seleccionado()
+        ok = cand is not None and cand.puntaje_db is not None
+        self.btn_canal.config(state="normal" if ok else "disabled")
+
+    def ver_canal_seleccionado(self):
+        cand = self._candidato_seleccionado()
+        if cand is None:
+            messagebox.showinfo("En vivo", "Escanea primero y selecciona "
+                                           "un canal de la lista.")
+            return
+        if cand.puntaje_db is None:
+            messagebox.showwarning(
+                "En vivo", f"El canal x{cand.armonico} no se pudo sondear: "
+                           f"{cand.error or 'sin datos'}. Elige otro canal.")
+            return
+        self.armonico_seleccionado = cand.armonico
+        self.freq.set(round(cand.freq_mhz, 2))
+        if self.sesion is not None:
+            # Video corriendo: cambiar de canal sin detener la sesión.
+            if self.sesion.cambiar_canal(cand.freq_mhz, cand.armonico):
+                self.log(f"Cambiando al canal x{cand.armonico} · "
+                         f"{cand.freq_mhz:.2f} MHz ({cand.puntaje_db:.1f} dB) "
+                         "sin detener el vivo.")
+            else:
+                self.status.config(
+                    text="La sesión aún está arrancando; espera a que el "
+                         "video corra y vuelve a seleccionar el canal.")
+            return
+        self.start(canal=cand)
+
+    # ------------------------------------------------------ en vivo
+    def start(self, canal=None):
+        if self.sesion is not None or self._scan_running:
+            return
+        if self._dongle_ocupado():
+            messagebox.showwarning(
+                "En vivo", "Hay una captura en curso usando el dongle; "
+                           "detenla primero.")
+            return
+        try:
+            cfg = self._cfg(canal)
         except Exception as exc:  # noqa: BLE001 - formulario
             messagebox.showerror("En vivo", str(exc))
             return
@@ -574,19 +761,28 @@ class LivePanel(PanelBase):
             on_frame=lambda img, stats: self.app.queue.put(
                 ("live_frame", (img, stats))),
             on_status=lambda m: self.app.queue.put(("live_status", m)),
-            on_error=lambda m: self.app.queue.put(("live_error", m)))
+            on_error=lambda m: self.app.queue.put(("live_error", m)),
+            on_scan=lambda cands, freq: self.app.queue.put(
+                ("live_scan", (cands, freq))))
+        if canal is not None:
+            self.sesion.armonico_actual = canal.armonico
+            self.sesion.candidatos = list(self.candidatos)
         self.btn_start.config(state="disabled")
+        self.btn_scan.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.status.config(text="Arrancando…")
         self.sesion.start()
 
     def stop(self):
+        self._scan_cancel.set()
         if self.sesion is not None:
             self.sesion.stop()
             self.sesion = None
         self.btn_start.config(state="normal")
+        self.btn_scan.config(state="normal")
         self.btn_stop.config(state="disabled")
-        self.status.config(text="Detenido.")
+        self.status.config(text="Detenido. La lista de canales queda para "
+                                "seleccionar otro o reescanear.")
 
     def on_status(self, msg):
         self.status.config(text=msg)
@@ -611,8 +807,10 @@ class LivePanel(PanelBase):
         self._photo = ImageTk.PhotoImage(im)
         self.preview.config(image=self._photo, text="")
         self.btn_snap.config(state="normal")
+        canal = (f"x{stats['armonico']} · " if stats.get("armonico")
+                 else "")
         self.status.config(
-            text=f"● EN VIVO {stats.get('freq_mhz', 0):.2f} MHz · "
+            text=f"● EN VIVO canal {canal}{stats.get('freq_mhz', 0):.2f} MHz · "
                  f"{fps:.1f} imágenes/s · {stats['cuadros']} cuadros · "
                  f"~{stats['ancho_efectivo']} px efectivos · "
                  f"imagen {stats['imagen']}")
@@ -1237,7 +1435,7 @@ class TempestPanel(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("TempestSDR · Panel RTL-SDR (RTL2832U)")
-        self.geometry("980x680")
+        self.geometry("980x780")
         self.settings = load_settings()
         self.queue = queue.Queue()
         self.panels = {}
@@ -1311,6 +1509,10 @@ class TempestPanel(tk.Tk):
                     self.panels["live"].on_status(payload)
                 elif kind == "live_error":
                     self.panels["live"].on_error(payload)
+                elif kind == "live_scan":
+                    self.panels["live"].on_scan(payload)
+                elif kind == "live_scan_error":
+                    self.panels["live"].on_scan_error(payload)
                 elif kind == "preview":
                     panel_key, ruta = payload
                     self.panels[panel_key].show_preview(ruta)
@@ -1339,6 +1541,8 @@ class TempestPanel(tk.Tk):
         s["auto_keep_probes"] = cap.auto_keep.get()
         s["auto_force_weak"] = cap.auto_force.get()
         s["live_frames"] = self.panels["live"].frames.get()
+        s["live_freq_mhz"] = self.panels["live"].freq.get()
+        s["live_harmonic"] = self.panels["live"].armonico_seleccionado
         save_settings(s)
         self.destroy()
 

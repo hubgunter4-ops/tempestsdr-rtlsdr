@@ -29,7 +29,10 @@ python3 tempest_panel.py
   **⚡ Automatizar captura** hace todo el flujo solo (ver abajo).
 - **📺 En vivo** — reconstrucción continua tipo video desde el flujo IQ:
   detecta el dongle, busca el mejor armónico y la imagen se actualiza sola
-  (~2 imágenes/s) mientras la pantalla cambia; foto con 📸.
+  (~2 imágenes/s) mientras la pantalla cambia; foto con 📸. Con
+  **🔍 Escanear armónicos** ves la lista de canales con su puntaje y
+  seleccionas cuál mirar en vivo; con el video corriendo, seleccionar
+  otro canal lo cambia sin detener la sesión.
 - **🎚 Armónicos** — calcula las frecuencias según resolución/refresco o
   reloj de píxel directo; doble clic en una fila la envía a Captura.
 - **📐 Calculadora Yagi** — tabla de cortes y posiciones según frecuencia y
@@ -88,8 +91,21 @@ Módulo **📺 En vivo** del panel, o:
 
 ```
 python3 tempest_live.py --mode 1920x1080@60
+python3 tempest_live.py --scan-only        # lista canales con puntaje
+python3 tempest_live.py --harmonic 3       # ver el canal x3 del escaneo
 python3 tempest_live.py --synthetic --seconds 30   # sin hardware
 ```
+
+**Selección de canal desde el escaneo:** en el panel, **🔍 Escanear
+armónicos** sondea cada canal y llena la lista (canal, frecuencia,
+puntaje; ★ = mejor, débil < 13 dB, errores al final). Selecciona una
+fila y pulsa **📺 Ver en vivo en canal seleccionado** —o doble clic— y
+el video arranca en ese canal, aunque no sea el mejor ni supere el
+umbral: la selección manual manda. Con el video ya corriendo, la lista
+queda visible (● = canal en vivo) y seleccionar otro canal lo
+resintoniza al momento sin detener la sesión; solo se reinicia
+`rtl_sdr` y se vacía la ventana. Para **reescanear** sí hay que detener
+el vivo primero, porque el dongle está ocupado con el flujo.
 
 `rtl_sdr` entrega IQ en flujo continuo y cada ~0.4 s se reconstruye la
 imagen desde la ventana deslizante de los últimos 2 s. No son imágenes
