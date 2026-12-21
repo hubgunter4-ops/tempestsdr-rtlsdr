@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""Panel Tkinter para reconstrucción de video por emanaciones (TEMPEST) con RTL-SDR.
+
+Módulos (barra lateral):
+  - Captura: graba IQ con rtl_sdr en el armónico elegido.
+  - Armónicos: calcula frecuencias de emanación según el modo de video.
+  - Reconstrucción: convierte una captura IQ en imagen.
+  - Prueba sintética: valida el flujo sin hardware.
+  - Marauder (ESP32): monitor serial de la NodeMCU-32S con comandos
+    defensivos de detección (scanap, packetcount, sniffdeauth, sniffesp…).
+  - Administración: rutas, valores por defecto y diagnóstico.
+
+Requiere: Python 3, tkinter, numpy, Pillow. Para capturar: rtl_sdr en el PATH
+(Windows: drivers con Zadig). Uso previsto: medir tu propio equipo.
+
+  python3 tempest_panel.py
+"""
+import glob
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import armonicos as arm
+import tempest_recon as tr
+import yagi
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(BASE, "settings.json")
+DEFAULT_SETTINGS = {
+    "rtl_sdr_path": "rtl_sdr",
+    "fs": 2_400_000,
+    "gain": 40,
+    "output_dir": BASE,
+    "mode": "1920x1080@60",
+    "freq_mhz": 445.5,
+    "duration_s": 20,
+    "marauder_port": "",
+    "marauder_baud": 115200,
+}
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as fh:
+            s.update(json.load(fh))
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as fh:
+            json.dump(s, fh, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+class PanelBase(ttk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, padding=12)
+        self.app = app
+
+    def log(self, msg):
+        self.app.log(msg)
+
+
+class CapturaPanel(PanelBase):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        s = app.settings
+        self.proc = None
+        self.start_time = None
+        self.duration = tk.DoubleVar(value=s["duration_s"])
+
+        ttk.Label(self, text="Captura IQ con RTL-SDR", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Modo de video:").grid(row=1, column=0, sticky="e")
+        self.mode = ttk.Combobox(self, values=sorted(tr.MODOS), state="readonly", width=18)
+        self.mode.set(s["mode"])
+        self.mode.grid(row=1, column=1, sticky="w")
+        self.mode.bind("<<ComboboxSelected>>", lambda e: self.refresh_harmonics())
+
+        ttk.Label(self, text="Armónico:").grid(row=1, column=2, sticky="e")
+        self.harmonic = ttk.Combobox(self, state="readonly", width=26)
+        self.harmonic.grid(row=1, column=3, sticky="w")
+        self.harmonic.bind("<<ComboboxSelected>>", lambda e: self.apply_harmonic())
+
+        ttk.Label(self, text="Frecuencia (MHz):").grid(row=2, column=0, sticky="e", pady=4)
+        self.freq = tk.DoubleVar(value=s["freq_mhz"])
+        ttk.Entry(self, textvariable=self.freq, width=14).grid(row=2, column=1, sticky="w")
+
+        ttk.Label(self, text="Muestreo (Hz):").grid(row=2, column=2, sticky="e")
+        self.fs = tk.IntVar(value=s["fs"])
+        ttk.Entry(self, textvariable=self.fs, width=14).grid(row=2, column=3, sticky="w")
+
+        ttk.Label(self, text="Ganancia (dB):").grid(row=3, column=0, sticky="e", pady=4)
+        self.gain = tk.IntVar(value=s["gain"])
+        ttk.Spinbox(self, from_=0, to=50, textvariable=self.gain, width=8).grid(
+            row=3, column=1, sticky="w")
+
+        ttk.Label(self, text="Duración (s):").grid(row=3, column=2, sticky="e")
+        ttk.Spinbox(self, from_=2, to=300, textvariable=self.duration, width=8).grid(
+            row=3, column=3, sticky="w")
+
+        ttk.Label(self, text="Archivo IQ:").grid(row=4, column=0, sticky="e", pady=4)
+        self.outfile = tk.StringVar(value=os.path.join(s["output_dir"], "captura.iq"))
+        ttk.Entry(self, textvariable=self.outfile, width=44).grid(
+            row=4, column=1, columnspan=2, sticky="we")
+        ttk.Button(self, text="Examinar…", command=self.pick_file).grid(row=4, column=3)
+
+        self.btn_start = ttk.Button(self, text="▶ Iniciar captura", command=self.start)
+        self.btn_start.grid(row=5, column=1, pady=12, sticky="w")
+        self.btn_stop = ttk.Button(self, text="■ Detener", command=self.stop, state="disabled")
+        self.btn_stop.grid(row=5, column=2, pady=12, sticky="w")
+
+        self.progress = ttk.Progressbar(self, maximum=100)
+        self.progress.grid(row=6, column=0, columnspan=4, sticky="we")
+
+        self.warn = ttk.Label(self, foreground="#b00")
+        self.warn.grid(row=7, column=0, columnspan=4, sticky="w", pady=6)
+
+        ttk.Label(self, text="Consejo: antena pegada al cable HDMI, imagen quieta y de alto "
+                             "contraste en pantalla durante la captura.",
+                  wraplength=560, foreground="#555").grid(
+            row=8, column=0, columnspan=4, sticky="w", pady=4)
+
+        self.columnconfigure(1, weight=1)
+        self.refresh_harmonics()
+        self.check_tool()
+
+    def check_tool(self):
+        path = self.app.settings["rtl_sdr_path"]
+        if shutil.which(path) is None and not os.path.isfile(path):
+            self.warn.config(text=f"⚠ No se encontró «{path}». Instala rtl-sdr o ajusta la "
+                                  "ruta en Administración. El resto de paneles sí funciona.")
+        else:
+            self.warn.config(text="")
+
+    def refresh_harmonics(self):
+        pc = tr.MODOS[self.mode.get()][3]
+        self.harmonics = arm.armonicos(pc)
+        self.harmonic["values"] = [
+            f"x{n} · {f:.2f} MHz" + (f" ({nota})" if nota else "")
+            for n, f, nota in self.harmonics
+        ]
+        if self.harmonics:
+            self.harmonic.current(min(2, len(self.harmonics) - 1))
+            self.apply_harmonic()
+
+    def apply_harmonic(self):
+        idx = self.harmonic.current()
+        if 0 <= idx < len(self.harmonics):
+            self.freq.set(round(self.harmonics[idx][1], 3))
+
+    def set_freq_mhz(self, mhz):
+        self.freq.set(round(mhz, 3))
+        self.log(f"Frecuencia de captura fijada en {mhz:.2f} MHz desde Armónicos.")
+
+    def pick_file(self):
+        ruta = filedialog.asksaveasfilename(
+            title="Archivo IQ de salida", defaultextension=".iq",
+            filetypes=[("IQ crudo", "*.iq"), ("Todos", "*.*")])
+        if ruta:
+            self.outfile.set(ruta)
+
+    def start(self):
+        if self.proc is not None:
+            return
+        path = self.app.settings["rtl_sdr_path"]
+        freq_hz = int(self.freq.get() * 1e6)
+        samples = int(self.duration.get() * self.fs.get())
+        cmd = [path, "-f", str(freq_hz), "-s", str(self.fs.get()),
+               "-g", str(self.gain.get()), "-n", str(samples), self.outfile.get()]
+        self.log("Capturando: " + " ".join(cmd))
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True)
+        except OSError as exc:
+            messagebox.showerror("Captura", f"No se pudo ejecutar rtl_sdr: {exc}")
+            return
+        self.start_time = time.time()
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        threading.Thread(target=self._watch, args=(self.outfile.get(),), daemon=True).start()
+        self._tick()
+
+    def _watch(self, outfile):
+        out, _ = self.proc.communicate()
+        self.app.queue.put(("log", out.strip()[-2000:] if out else ""))
+        self.app.queue.put(("capture_done", outfile))
+
+    def _tick(self):
+        if self.proc is None:
+            return
+        elapsed = time.time() - self.start_time
+        self.progress["value"] = min(100, 100 * elapsed / max(1, self.duration.get()))
+        if self.proc.poll() is None:
+            self.after(200, self._tick)
+
+    def stop(self):
+        if self.proc is not None:
+            self.proc.terminate()
+            self.log("Captura detenida por el usuario.")
+
+    def on_done(self, ruta):
+        self.proc = None
+        self.progress["value"] = 100
+        self.btn_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        tam = os.path.getsize(ruta) if os.path.isfile(ruta) else 0
+        self.log(f"Captura terminada: {ruta} ({tam/1e6:.1f} MB). "
+                 "Pásala al panel Reconstrucción.")
+        self.app.panels["recon"].set_iq(ruta)
+
+
+class ArmonicosPanel(PanelBase):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        ttk.Label(self, text="Armónicos del reloj de píxel", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 10))
+
+        self.w = tk.IntVar(value=1920)
+        self.h = tk.IntVar(value=1080)
+        self.hz = tk.DoubleVar(value=60)
+        for col, (label, var) in enumerate(
+                [("Ancho:", self.w), ("Alto:", self.h), ("Refresco (Hz):", self.hz)]):
+            ttk.Label(self, text=label).grid(row=1, column=col * 2, sticky="e")
+            ttk.Entry(self, textvariable=var, width=9).grid(row=1, column=col * 2 + 1, sticky="w")
+
+        ttk.Label(self, text="o reloj de píxel directo (MHz):").grid(
+            row=2, column=0, columnspan=2, sticky="e", pady=6)
+        self.pc = tk.DoubleVar(value=0)
+        ttk.Entry(self, textvariable=self.pc, width=9).grid(row=2, column=2, sticky="w")
+        ttk.Button(self, text="Calcular", command=self.calculate).grid(row=2, column=3)
+
+        self.tree = ttk.Treeview(self, columns=("n", "f", "nota"), show="headings", height=14)
+        for col, txt, width in [("n", "Armónico", 90), ("f", "Frecuencia (MHz)", 160),
+                                ("nota", "Nota", 300)]:
+            self.tree.heading(col, text=txt)
+            self.tree.column(col, width=width)
+        self.tree.grid(row=3, column=0, columnspan=6, sticky="nsew", pady=8)
+        self.tree.bind("<Double-1>", lambda e: self.send_to_capture())
+
+        ttk.Button(self, text="Enviar frecuencia a Captura",
+                   command=self.send_to_capture).grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(self, text="Doble clic en una fila también la envía. Busca la portadora que "
+                             "desaparece al apagar la pantalla.",
+                  foreground="#555").grid(row=4, column=2, columnspan=4, sticky="w")
+        self.rowconfigure(3, weight=1)
+        self.columnconfigure(5, weight=1)
+        self.rows = []
+        self.calculate()
+
+    def calculate(self):
+        pc = self.pc.get()
+        if pc <= 0:
+            modo = tr.MODOS.get(f"{self.w.get()}x{self.h.get()}@{int(self.hz.get())}")
+            pc = modo[3] if modo else arm.pixel_clock_cvt_rb(
+                self.w.get(), self.h.get(), self.hz.get())
+        self.rows = arm.armonicos(pc)
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for n, f, nota in self.rows:
+            self.tree.insert("", "end", values=(f"x{n}", f"{f:.2f}", nota))
+        self.log(f"Armónicos calculados para reloj de píxel {pc:.2f} MHz.")
+
+    def send_to_capture(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Armónicos", "Selecciona primero una fila.")
+            return
+        idx = self.tree.index(sel[0])
+        mhz = self.rows[idx][1]
+        self.app.panels["captura"].set_freq_mhz(mhz)
+        self.app.show_panel("captura")
+
+
+class ReconPanel(PanelBase):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        s = app.settings
+        ttk.Label(self, text="Reconstrucción de imagen", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Archivo IQ:").grid(row=1, column=0, sticky="e")
+        self.iq = tk.StringVar(value=os.path.join(s["output_dir"], "captura.iq"))
+        ttk.Entry(self, textvariable=self.iq, width=46).grid(row=1, column=1, columnspan=2, sticky="we")
+        ttk.Button(self, text="Examinar…", command=self.pick_iq).grid(row=1, column=3)
+
+        ttk.Label(self, text="Modo de video:").grid(row=2, column=0, sticky="e", pady=4)
+        self.mode = ttk.Combobox(self, values=sorted(tr.MODOS), state="readonly", width=18)
+        self.mode.set(s["mode"])
+        self.mode.grid(row=2, column=1, sticky="w")
+
+        ttk.Label(self, text="Cuadros a promediar:").grid(row=2, column=2, sticky="e")
+        self.frames = tk.IntVar(value=120)
+        ttk.Spinbox(self, from_=1, to=600, textvariable=self.frames, width=8).grid(
+            row=2, column=3, sticky="w")
+
+        ttk.Label(self, text="Muestreo (Hz):").grid(row=3, column=0, sticky="e", pady=4)
+        self.fs = tk.IntVar(value=s["fs"])
+        ttk.Entry(self, textvariable=self.fs, width=14).grid(row=3, column=1, sticky="w")
+        self.invert = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="Invertir contraste", variable=self.invert).grid(
+            row=3, column=2, sticky="w")
+
+        ttk.Label(self, text="Imagen de salida:").grid(row=4, column=0, sticky="e", pady=4)
+        self.out = tk.StringVar(value=os.path.join(s["output_dir"], "pantalla.png"))
+        ttk.Entry(self, textvariable=self.out, width=46).grid(row=4, column=1, columnspan=2, sticky="we")
+        ttk.Button(self, text="Examinar…", command=self.pick_out).grid(row=4, column=3)
+
+        self.btn = ttk.Button(self, text="▶ Reconstruir", command=self.run)
+        self.btn.grid(row=5, column=1, pady=10, sticky="w")
+
+        self.preview = ttk.Label(self, text="(sin imagen todavía)", anchor="center",
+                                 relief="groove")
+        self.preview.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=6)
+        self.rowconfigure(6, weight=1)
+        self.columnconfigure(1, weight=1)
+        self._photo = None
+
+    def set_iq(self, ruta):
+        self.iq.set(ruta)
+
+    def pick_iq(self):
+        ruta = filedialog.askopenfilename(title="Captura IQ",
+                                          filetypes=[("IQ crudo", "*.iq"), ("Todos", "*.*")])
+        if ruta:
+            self.iq.set(ruta)
+
+    def pick_out(self):
+        ruta = filedialog.asksaveasfilename(title="Imagen de salida", defaultextension=".png",
+                                            filetypes=[("PNG", "*.png")])
+        if ruta:
+            self.out.set(ruta)
+
+    def run(self):
+        ruta = self.iq.get()
+        if not os.path.isfile(ruta):
+            messagebox.showerror("Reconstrucción", f"No existe el archivo IQ:\n{ruta}")
+            return
+        self.btn.config(state="disabled")
+        self.log(f"Reconstruyendo {ruta} en modo {self.mode.get()}…")
+        # Los valores Tk se leen aquí, en el hilo principal: no son thread-safe.
+        args = (ruta, float(self.fs.get()), self.mode.get(),
+                self.frames.get(), self.out.get(), self.invert.get())
+        threading.Thread(target=self._work, args=args, daemon=True).start()
+
+    def _work(self, ruta, fs, mode, frames, out, invert):
+        try:
+            iq = tr.cargar_iq(ruta)
+            senal = tr.demodular_am(iq)
+            img, spl, cuadros = tr.reconstruir(
+                senal, fs, tr.MODOS[mode], cuadros_max=frames)
+            tr.guardar_png(img, out, invertir=invert)
+            self.app.queue.put(("log", f"Listo: {cuadros} cuadros, {spl:.2f} muestras/línea, "
+                                       f"~{img.shape[1]} px horizontales efectivos."))
+            self.app.queue.put(("preview", ("recon", out)))
+        except Exception as exc:  # noqa: BLE001 - se reporta al usuario
+            self.app.queue.put(("log", f"Error en reconstrucción: {exc}"))
+        finally:
+            self.app.queue.put(("recon_done", None))
+
+    def show_preview(self, ruta):
+        from PIL import Image, ImageTk
+        im = Image.open(ruta)
+        im.thumbnail((720, 460))
+        self._photo = ImageTk.PhotoImage(im)
+        self.preview.config(image=self._photo, text="")
+
+
+class SinteticoPanel(PanelBase):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        ttk.Label(self, text="Prueba sintética (sin hardware)", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        ttk.Label(self, text="Genera una emanación simulada con ruido y error de reloj, "
+                             "y la reconstruye. Sirve para validar el flujo completo.",
+                  wraplength=560, foreground="#555").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=4)
+
+        ttk.Label(self, text="Modo de video:").grid(row=2, column=0, sticky="e", pady=6)
+        self.mode = ttk.Combobox(self, values=sorted(tr.MODOS), state="readonly", width=18)
+        self.mode.set(app.settings["mode"])
+        self.mode.grid(row=2, column=1, sticky="w")
+
+        ttk.Label(self, text="SNR (dB):").grid(row=2, column=2, sticky="e")
+        self.snr = tk.DoubleVar(value=18)
+        ttk.Spinbox(self, from_=0, to=60, textvariable=self.snr, width=8).grid(
+            row=2, column=3, sticky="w")
+
+        self.btn = ttk.Button(self, text="▶ Generar y reconstruir", command=self.run)
+        self.btn.grid(row=3, column=1, pady=10, sticky="w")
+
+        self.preview = ttk.Label(self, text="(sin imagen todavía)", anchor="center",
+                                 relief="groove")
+        self.preview.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=6)
+        self.rowconfigure(4, weight=1)
+        self.columnconfigure(1, weight=1)
+        self._photo = None
+
+    def run(self):
+        self.btn.config(state="disabled")
+        self.log("Generando emanación sintética y reconstruyendo…")
+        args = (self.mode.get(), self.snr.get())
+        threading.Thread(target=self._work, args=args, daemon=True).start()
+
+    def _work(self, mode, snr):
+        try:
+            out_dir = self.app.settings["output_dir"]
+            modo = tr.MODOS[mode]
+            crudo, _ = tr.generar_sintetico(modo, fs=float(self.app.settings["fs"]),
+                                            snr_db=snr)
+            iq_path = os.path.join(out_dir, "sintetico.iq")
+            png_path = os.path.join(out_dir, "prueba.png")
+            crudo.tofile(iq_path)
+            iq = tr.cargar_iq(iq_path)
+            senal = tr.demodular_am(iq)
+            img, spl, cuadros = tr.reconstruir(
+                senal, float(self.app.settings["fs"]), modo, cuadros_max=120)
+            tr.guardar_png(img, png_path)
+            self.app.queue.put(("log", f"Prueba sintética lista: {cuadros} cuadros, "
+                                       f"{spl:.2f} muestras/línea → {png_path}"))
+            self.app.queue.put(("preview", ("sintetico", png_path)))
+        except Exception as exc:  # noqa: BLE001
+            self.app.queue.put(("log", f"Error en prueba sintética: {exc}"))
+        finally:
+            self.app.queue.put(("sintetico_done", None))
+
+    def show_preview(self, ruta):
+        from PIL import Image, ImageTk
+        im = Image.open(ruta)
+        im.thumbnail((720, 460))
+        self._photo = ImageTk.PhotoImage(im)
+        self.preview.config(image=self._photo, text="")
+
+
+class AdminPanel(PanelBase):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        s = app.settings
+        ttk.Label(self, text="Administración", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Ruta de rtl_sdr:").grid(row=1, column=0, sticky="e")
+        self.rtl_path = tk.StringVar(value=s["rtl_sdr_path"])
+        ttk.Entry(self, textvariable=self.rtl_path, width=42).grid(row=1, column=1, sticky="we")
+        ttk.Button(self, text="Examinar…", command=self.pick_rtl).grid(row=1, column=2)
+
+        ttk.Label(self, text="Carpeta de salida:").grid(row=2, column=0, sticky="e", pady=4)
+        self.out_dir = tk.StringVar(value=s["output_dir"])
+        ttk.Entry(self, textvariable=self.out_dir, width=42).grid(row=2, column=1, sticky="we")
+        ttk.Button(self, text="Examinar…", command=self.pick_dir).grid(row=2, column=2)
+
+        ttk.Label(self, text="Muestreo por defecto (Hz):").grid(row=3, column=0, sticky="e", pady=4)
+        self.fs = tk.IntVar(value=s["fs"])
+        ttk.Entry(self, textvariable=self.fs, width=14).grid(row=3, column=1, sticky="w")
+
+        ttk.Label(self, text="Ganancia por defecto (dB):").grid(row=4, column=0, sticky="e", pady=4)
+        self.gain = tk.IntVar(value=s["gain"])
+        ttk.Spinbox(self, from_=0, to=50, textvariable=self.gain, width=8).grid(
+            row=4, column=1, sticky="w")
+
+        ttk.Button(self, text="Guardar ajustes", command=self.save).grid(
+            row=5, column=1, pady=10, sticky="w")
+        ttk.Button(self, text="Verificar dependencias y dispositivo",
+                   command=self.diagnose).grid(row=5, column=2, pady=10, sticky="w")
+
+        self.report = tk.Text(self, height=12, wrap="word")
+        self.report.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=6)
+        self.report.insert("1.0",
+            "Límites honestos: con 2.4 MSps la resolución horizontal efectiva a "
+            "1080p60 es ~31 px (texto grande sí, texto normal no). Distancia de "
+            "metros, imagen quieta durante la captura. Uso previsto: medir las "
+            "emanaciones de tu propio equipo.")
+        self.report.config(state="disabled")
+        self.rowconfigure(6, weight=1)
+        self.columnconfigure(1, weight=1)
+
+    def pick_rtl(self):
+        ruta = filedialog.askopenfilename(title="Binario rtl_sdr")
+        if ruta:
+            self.rtl_path.set(ruta)
+
+    def pick_dir(self):
+        ruta = filedialog.askdirectory(title="Carpeta de salida")
+        if ruta:
+            self.out_dir.set(ruta)
+
+    def save(self):
+        s = self.app.settings
+        s["rtl_sdr_path"] = self.rtl_path.get()
+        s["output_dir"] = self.out_dir.get()
+        s["fs"] = self.fs.get()
+        s["gain"] = self.gain.get()
+        save_settings(s)
+        self.app.panels["captura"].check_tool()
+        self.log("Ajustes guardados en settings.json.")
+
+    def diagnose(self):
+        lineas = []
+        lineas.append(f"Python {sys.version.split()[0]}")
+        for mod in ("tkinter", "numpy", "PIL"):
+            try:
+                __import__(mod)
+                lineas.append(f"  {mod}: OK")
+            except ImportError:
+                lineas.append(f"  {mod}: FALTA (pip install {mod.lower()})")
+        path = self.rtl_path.get()
+        encontrado = shutil.which(path) or (path if os.path.isfile(path) else None)
+        lineas.append(f"rtl_sdr: {encontrado or 'NO encontrado'}")
+        if encontrado:
+            try:
+                r = subprocess.run([encontrado, "-t"], capture_output=True,
+                                   text=True, timeout=10)
+                salida = (r.stdout + r.stderr).strip().splitlines()
+                lineas.append("rtl_sdr -t (dispositivo):")
+                lineas.extend("  " + l for l in salida[:8])
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                lineas.append(f"  no se pudo probar el dispositivo: {exc}")
+        self.report.config(state="normal")
+        self.report.delete("1.0", "end")
+        self.report.insert("1.0", "\n".join(lineas))
+        self.report.config(state="disabled")
+        self.log("Diagnóstico completado (panel Administración).")
+
+
+def list_serial_ports():
+    """Puertos serie candidatos en Linux (Ubuntu) y macOS, sin dependencias."""
+    ports = []
+    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/cu.usbserial*",
+                    "/dev/cu.usbmodem*", "/dev/cu.SLAB*"):
+        ports.extend(sorted(glob.glob(pattern)))
+    return ports
+
+
+class MarauderPanel(PanelBase):
+    """Monitor serial para la NodeMCU-32S con ESP32 Marauder.
+
+    Solo biblioteca estándar: en Linux/macOS abre el puerto con termios en
+    modo raw. Botones predefinidos de detección defensiva; la caja de
+    comando libre queda para el resto de la CLI de tu propia placa.
+    """
+
+    # (etiqueta, comando) — detección pasiva / inventario, sin ataques.
+    PRESETS = [
+        ("Escanear APs", "scanap"),
+        ("Listar APs", "list -a"),
+        ("Detener escaneo", "stopscan"),
+        ("Detectar deauth", "sniffdeauth"),
+        ("Detectar ESP cercanos", "sniffesp"),
+        ("Escanear BLE", "blescan"),
+        ("Ayuda", "help"),
+    ]
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        s = app.settings
+        self.fd = None
+        self.reader = None
+        self._stop = threading.Event()
+
+        ttk.Label(self, text="Marauder · NodeMCU-32S (ESP32)",
+                  font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Puerto:").grid(row=1, column=0, sticky="e")
+        self.port = ttk.Combobox(self, width=24)
+        self.port.grid(row=1, column=1, sticky="w")
+        ttk.Button(self, text="↻ Puertos", command=self.refresh_ports).grid(
+            row=1, column=2, sticky="w")
+        ttk.Label(self, text="Baudios:").grid(row=1, column=3, sticky="e")
+        self.baud = ttk.Combobox(
+            self, values=[9600, 57600, 115200, 230400], width=10)
+        self.baud.set(str(s.get("marauder_baud", 115200)))
+        self.baud.grid(row=1, column=4, sticky="w")
+        self.btn_conn = ttk.Button(self, text="Conectar", command=self.toggle)
+        self.btn_conn.grid(row=1, column=5, sticky="w", padx=6)
+
+        self.status = ttk.Label(self, text="Sin conexión.", foreground="#555")
+        self.status.grid(row=2, column=0, columnspan=6, sticky="w", pady=4)
+
+        presets = ttk.LabelFrame(self, text="Detección (pasiva)", padding=6)
+        presets.grid(row=3, column=0, columnspan=6, sticky="we", pady=4)
+        for i, (label, cmd) in enumerate(self.PRESETS):
+            ttk.Button(presets, text=label,
+                       command=lambda c=cmd: self.send(c)).grid(
+                row=0, column=i, padx=2, sticky="we")
+        ttk.Label(presets, text="Canal:").grid(row=1, column=0, sticky="e", pady=6)
+        self.channel = tk.IntVar(value=6)
+        ttk.Spinbox(presets, from_=1, to=14, textvariable=self.channel,
+                    width=5).grid(row=1, column=1, sticky="w")
+        ttk.Button(presets, text="Actividad del canal (packetcount)",
+                   command=self.packetcount).grid(
+            row=1, column=2, columnspan=3, sticky="w")
+        ttk.Label(presets, text="Compara 1, 6 y 11: el canal con menos "
+                                "paquetes/s es el más libre.",
+                  foreground="#555").grid(row=1, column=5, columnspan=2, sticky="w")
+
+        self.term = tk.Text(self, height=18, wrap="word", state="disabled",
+                            font=("monospace", 10))
+        self.term.grid(row=4, column=0, columnspan=6, sticky="nsew", pady=6)
+
+        ttk.Label(self, text="Comando:").grid(row=5, column=0, sticky="e")
+        self.cmd = tk.StringVar()
+        entry = ttk.Entry(self, textvariable=self.cmd, width=44)
+        entry.grid(row=5, column=1, columnspan=3, sticky="we")
+        entry.bind("<Return>", lambda e: self.send_entry())
+        ttk.Button(self, text="Enviar", command=self.send_entry).grid(
+            row=5, column=4, sticky="w")
+        ttk.Button(self, text="Guardar registro…", command=self.save_log).grid(
+            row=5, column=5, sticky="w")
+        ttk.Button(self, text="Limpiar", command=self.clear).grid(
+            row=6, column=4, sticky="w", pady=4)
+        ttk.Label(self, text="Uso previsto: auditar tu propia red. En Ubuntu, "
+                             "si el puerto no abre, agrega tu usuario al grupo "
+                             "dialout y vuelve a iniciar sesión.",
+                  wraplength=640, foreground="#555").grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=4)
+
+        self.rowconfigure(4, weight=1)
+        self.columnconfigure(1, weight=1)
+        self.refresh_ports(prefer=s.get("marauder_port", ""))
+
+    # -- puerto ---------------------------------------------------------
+    def refresh_ports(self, prefer=""):
+        ports = list_serial_ports()
+        self.port["values"] = ports
+        if prefer and prefer in ports:
+            self.port.set(prefer)
+        elif ports:
+            self.port.set(ports[0])
+        elif prefer:
+            self.port.set(prefer)
+        self.log(f"Puertos serie detectados: {', '.join(ports) or 'ninguno'}.")
+
+    def toggle(self):
+        if self.fd is None:
+            self.connect()
+        else:
+            self.disconnect()
+
+    def connect(self):
+        port = self.port.get().strip()
+        if not port:
+            messagebox.showinfo("Marauder", "Elige o escribe un puerto, "
+                                            "por ejemplo /dev/ttyUSB0.")
+            return
+        try:
+            baud = int(self.baud.get())
+        except ValueError:
+            messagebox.showerror("Marauder", "Baudios no válidos.")
+            return
+        try:
+            import termios
+            fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            attrs = termios.tcgetattr(fd)
+            speed = getattr(termios, f"B{baud}", None)
+            if speed is None:
+                raise ValueError(f"velocidad no soportada: {baud}")
+            attrs[0] = 0                       # iflag: raw
+            attrs[1] = 0                       # oflag: raw
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0                       # lflag: raw, sin eco
+            attrs[4] = speed                   # ispeed
+            attrs[5] = speed                   # ospeed
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 1        # lectura con timeout 0.1 s
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            termios.tcflush(fd, termios.TCIOFLUSH)
+        except (OSError, ValueError, ImportError) as exc:
+            messagebox.showerror(
+                "Marauder",
+                f"No se pudo abrir {port}:\n{exc}\n\n"
+                "En Ubuntu suele ser permisos: "
+                "sudo usermod -aG dialout $USER y reinicia sesión.")
+            return
+        self.fd = fd
+        self._stop.clear()
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+        self.btn_conn.config(text="Desconectar")
+        self.status.config(text=f"Conectado a {port} a {baud} baudios.")
+        self.app.settings["marauder_port"] = port
+        self.app.settings["marauder_baud"] = baud
+        save_settings(self.app.settings)
+        self.log(f"Marauder conectado en {port}. Envía «help» para la CLI.")
+
+    def disconnect(self):
+        self._stop.set()
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        self.btn_conn.config(text="Conectar")
+        self.status.config(text="Sin conexión.")
+        self.log("Marauder desconectado.")
+
+    def _read_loop(self):
+        import select
+        while not self._stop.is_set() and self.fd is not None:
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                data = os.read(self.fd, 4096)
+            except OSError as exc:
+                self.app.queue.put(("marauder_rx",
+                                    f"\n[error de lectura: {exc}]\n"))
+                break
+            if data:
+                self.app.queue.put(
+                    ("marauder_rx", data.decode("utf-8", "replace")))
+
+    # -- comandos -------------------------------------------------------
+    def send(self, cmd):
+        if self.fd is None:
+            messagebox.showinfo("Marauder", "Primero conecta la placa.")
+            return
+        try:
+            os.write(self.fd, (cmd.strip() + "\n").encode())
+        except OSError as exc:
+            messagebox.showerror("Marauder", f"No se pudo enviar: {exc}")
+            return
+        self.append(f"> {cmd.strip()}\n")
+        self.log(f"Marauder ← {cmd.strip()}")
+
+    def send_entry(self):
+        cmd = self.cmd.get().strip()
+        if cmd:
+            self.send(cmd)
+            self.cmd.set("")
+
+    def packetcount(self):
+        ch = self.channel.get()
+        self.send(f"channel {ch}")
+        self.after(300, lambda: self.send("packetcount"))
+
+    # -- terminal -------------------------------------------------------
+    def append(self, text):
+        self.term.config(state="normal")
+        self.term.insert("end", text)
+        self.term.see("end")
+        self.term.config(state="disabled")
+
+    def clear(self):
+        self.term.config(state="normal")
+        self.term.delete("1.0", "end")
+        self.term.config(state="disabled")
+
+    def save_log(self):
+        ruta = filedialog.asksaveasfilename(
+            title="Guardar registro Marauder", defaultextension=".log",
+            initialfile="marauder.log",
+            filetypes=[("Registro", "*.log"), ("Texto", "*.txt")])
+        if not ruta:
+            return
+        with open(ruta, "w", encoding="utf-8") as fh:
+            fh.write(self.term.get("1.0", "end"))
+        self.log(f"Registro Marauder guardado en {ruta}.")
+
+
+class YagiPanel(PanelBase):
+    """Calculadora de antena Yagi y estimador de alcance."""
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        ttk.Label(self, text="Calculadora Yagi y alcance", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Frecuencia (MHz):").grid(row=1, column=0, sticky="e")
+        self.freq = tk.DoubleVar(value=app.settings.get("freq_mhz", 445.5))
+        ttk.Entry(self, textvariable=self.freq, width=11).grid(row=1, column=1, sticky="w")
+        ttk.Label(self, text="Elementos:").grid(row=1, column=2, sticky="e")
+        self.elementos = tk.IntVar(value=15)
+        ttk.Spinbox(self, from_=3, to=21, textvariable=self.elementos, width=6,
+                    command=self.calculate).grid(row=1, column=3, sticky="w")
+        ttk.Button(self, text="Calcular", command=self.calculate).grid(row=1, column=4)
+        ttk.Button(self, text="Exportar tabla…", command=self.export).grid(row=1, column=5)
+
+        self.resumen = ttk.Label(self, font=("", 11, "bold"))
+        self.resumen.grid(row=2, column=0, columnspan=6, sticky="w", pady=6)
+
+        self.tree = ttk.Treeview(self, columns=("el", "lon", "pos"),
+                                 show="headings", height=13)
+        for col, txt, width in [("el", "Elemento", 150), ("lon", "Longitud (cm)", 150),
+                                ("pos", "Posición desde reflector (cm)", 230)]:
+            self.tree.heading(col, text=txt)
+            self.tree.column(col, width=width)
+        self.tree.grid(row=3, column=0, columnspan=6, sticky="nsew", pady=4)
+
+        ttk.Separator(self, orient="horizontal").grid(
+            row=4, column=0, columnspan=6, sticky="we", pady=8)
+        ttk.Label(self, text="Estimador de alcance", font=("", 11, "bold")).grid(
+            row=5, column=0, columnspan=6, sticky="w")
+
+        ttk.Label(self, text="Distancia base con telescópica (m):").grid(
+            row=6, column=0, columnspan=2, sticky="e", pady=3)
+        self.base = tk.DoubleVar(value=2.0)
+        ttk.Entry(self, textvariable=self.base, width=8).grid(row=6, column=2, sticky="w")
+        self.lna = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self, text="LNA en la antena (+6 dB)",
+                        variable=self.lna, command=self.calculate).grid(
+            row=6, column=3, columnspan=2, sticky="w")
+
+        ttk.Label(self, text="Cuadros promediados:").grid(
+            row=7, column=0, columnspan=2, sticky="e", pady=3)
+        self.cuadros = tk.IntVar(value=600)
+        ttk.Spinbox(self, from_=30, to=3600, increment=30, textvariable=self.cuadros,
+                    width=8, command=self.calculate).grid(row=7, column=2, sticky="w")
+        ttk.Label(self, text="Paredes intermedias:").grid(row=7, column=3, sticky="e")
+        self.paredes = tk.IntVar(value=0)
+        ttk.Spinbox(self, from_=0, to=6, textvariable=self.paredes, width=6,
+                    command=self.calculate).grid(row=7, column=4, sticky="w")
+
+        self.alcance = ttk.Label(self, font=("", 11, "bold"), foreground="#14532d")
+        self.alcance.grid(row=8, column=0, columnspan=6, sticky="w", pady=6)
+        ttk.Label(self, text="Varilla de aluminio 6–8 mm; dipolo partido ~73 Ω con choke de "
+                             "ferrita. Prueba polarización horizontal y vertical. "
+                             "Estimación en espacio libre: cada pared resta 5–15 dB en UHF.",
+                  wraplength=640, foreground="#555").grid(
+            row=9, column=0, columnspan=6, sticky="w")
+        self.rowconfigure(3, weight=1)
+        self.columnconfigure(5, weight=1)
+        self.tabla = []
+        self.calculate()
+
+    def calculate(self):
+        try:
+            tabla, ganancia, mastil, haz = yagi.disenar_yagi(
+                self.freq.get(), self.elementos.get())
+        except (ValueError, tk.TclError) as exc:
+            self.resumen.config(text=f"Datos no válidos: {exc}")
+            return
+        self.tabla = tabla
+        self.ganancia = ganancia
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for nombre, longitud, posicion in tabla:
+            self.tree.insert("", "end", values=(nombre, f"{longitud:.1f}", f"{posicion:.1f}"))
+        self.resumen.config(
+            text=f"Ganancia estimada {ganancia:.1f} dBi · mástil {mastil:.0f} cm · "
+                 f"ancho de haz ~{haz:.0f}°")
+        alcance, db = yagi.estimar_alcance(
+            self.base.get(), ganancia, lna=self.lna.get(),
+            cuadros=self.cuadros.get(), paredes=self.paredes.get())
+        self.alcance.config(
+            text=f"Alcance estimado: {alcance:.0f} m  (+{db:.0f} dB frente a la línea base)")
+
+    def export(self):
+        ruta = filedialog.asksaveasfilename(
+            title="Exportar tabla de cortes", defaultextension=".txt",
+            filetypes=[("Texto", "*.txt")])
+        if not ruta:
+            return
+        lineas = [f"Yagi {self.elementos.get()} elementos para {self.freq.get()} MHz",
+                  self.resumen.cget("text"), "",
+                  f"{'Elemento':<16}{'Longitud (cm)':>14}{'Posición (cm)':>15}"]
+        for nombre, longitud, posicion in self.tabla:
+            lineas.append(f"{nombre:<16}{longitud:>14.1f}{posicion:>15.1f}")
+        lineas += ["", self.alcance.cget("text")]
+        with open(ruta, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lineas) + "\n")
+        self.log(f"Tabla Yagi exportada a {ruta}")
+
+
+
+class TempestPanel(tk.Tk):
+    MODULES = [
+        ("captura", "📡  Captura", CapturaPanel),
+        ("armonicos", "🎚  Armónicos", ArmonicosPanel),
+        ("yagi", "📐  Calculadora Yagi", YagiPanel),
+        ("recon", "🖼  Reconstrucción", ReconPanel),
+        ("sintetico", "🧪  Prueba sintética", SinteticoPanel),
+        ("marauder", "🛰  Marauder ESP32", MarauderPanel),
+        ("admin", "⚙  Administración", AdminPanel),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.title("TempestSDR · Panel RTL-SDR (RTL2832U)")
+        self.geometry("980x680")
+        self.settings = load_settings()
+        self.queue = queue.Queue()
+        self.panels = {}
+        self.buttons = {}
+
+        sidebar = ttk.Frame(self, padding=8)
+        sidebar.pack(side="left", fill="y")
+        ttk.Label(sidebar, text="Módulos", font=("", 11, "bold")).pack(anchor="w", pady=4)
+        for key, label, _ in self.MODULES:
+            btn = ttk.Button(sidebar, text=label, width=24,
+                             command=lambda k=key: self.show_panel(k))
+            btn.pack(fill="x", pady=2)
+            self.buttons[key] = btn
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True)
+        self.content = ttk.Frame(right)
+        self.content.pack(fill="both", expand=True)
+
+        log_frame = ttk.LabelFrame(right, text="Registro", padding=4)
+        log_frame.pack(fill="x", padx=6, pady=6)
+        self.log_text = tk.Text(log_frame, height=6, wrap="word", state="disabled")
+        self.log_text.pack(fill="x")
+
+        for key, _, cls in self.MODULES:
+            panel = cls(self.content, self)
+            panel.pack(fill="both", expand=True)
+            panel.pack_forget()
+            self.panels[key] = panel
+
+        self.show_panel("captura")
+        self.log("Panel listo. Flujo: Armónicos → Captura → Reconstrucción. "
+                 "Sin hardware, prueba el módulo Prueba sintética.")
+        self.after(100, self._drain_queue)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def show_panel(self, key):
+        for k, panel in self.panels.items():
+            if k == key:
+                panel.pack(fill="both", expand=True)
+            else:
+                panel.pack_forget()
+        for k, btn in self.buttons.items():
+            btn.config(state="disabled" if k == key else "normal")
+
+    def log(self, msg):
+        if not msg:
+            return
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+
+    def _drain_queue(self):
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "log":
+                    self.log(payload)
+                elif kind == "capture_done":
+                    self.panels["captura"].on_done(payload)
+                elif kind == "preview":
+                    panel_key, ruta = payload
+                    self.panels[panel_key].show_preview(ruta)
+                elif kind == "recon_done":
+                    self.panels["recon"].btn.config(state="normal")
+                elif kind == "sintetico_done":
+                    self.panels["sintetico"].btn.config(state="normal")
+                elif kind == "marauder_rx":
+                    self.panels["marauder"].append(payload)
+        except queue.Empty:
+            pass
+        self.after(100, self._drain_queue)
+
+    def _on_close(self):
+        self.panels["marauder"].disconnect()
+        s = self.settings
+        cap = self.panels["captura"]
+        s["mode"] = cap.mode.get()
+        s["freq_mhz"] = cap.freq.get()
+        s["duration_s"] = cap.duration.get()
+        save_settings(s)
+        self.destroy()
+
+
+if __name__ == "__main__":
+    TempestPanel().mainloop()
