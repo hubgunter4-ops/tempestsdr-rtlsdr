@@ -42,10 +42,15 @@ def cargar_iq(ruta):
 def demodular_am(iq):
     """La emanación de video modula en amplitud la portadora: |IQ| es el video."""
     amp = np.abs(iq).astype(np.float64)
-    # Quita deriva lenta (DC) con media móvil larga.
-    ventana = 4096
-    nucleo = np.ones(ventana) / ventana
-    deriva = np.convolve(amp, nucleo, mode="same")
+    # Quita deriva lenta (DC) con media móvil larga. Por suma acumulada:
+    # np.convolve directo con ventana 4096 es O(n·ventana) y hacía el
+    # en vivo inviable (~10 s por imagen); esto es O(n).
+    ventana = min(4096, len(amp))
+    mitad = ventana // 2
+    extendida = np.pad(amp, mitad, mode="edge")
+    acumulado = np.concatenate([[0.0], np.cumsum(extendida)])
+    deriva = (acumulado[ventana:ventana + len(amp)]
+              - acumulado[:len(amp)]) / ventana
     return amp - deriva
 
 
@@ -88,11 +93,11 @@ def refinar_periodo_linea(senal, fs, spl_esperado):
     return fs / tasa
 
 
-def reconstruir(senal, fs, modo, cuadros_max=120, ancho_salida=None):
+def reconstruir(senal, fs, modo, cuadros_max=120, ancho_salida=None, spl_fijo=None):
     ancho, alto, refresco, pc_mhz, htotal, vtotal = modo
     tasa_linea = refresco * vtotal
     spl_esperado = fs / tasa_linea
-    spl = refinar_periodo_linea(senal, fs, spl_esperado)
+    spl = spl_fijo if spl_fijo else refinar_periodo_linea(senal, fs, spl_esperado)
     spf = spl * vtotal  # muestras por cuadro
 
     cuadros = int(len(senal) // spf)

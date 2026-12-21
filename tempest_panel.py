@@ -2,7 +2,8 @@
 """Panel Tkinter para reconstrucción de video por emanaciones (TEMPEST) con RTL-SDR.
 
 Módulos (barra lateral):
-  - Captura: graba IQ con rtl_sdr en el armónico elegido.
+  - Captura: graba IQ con rtl_sdr; «Automatizar captura» detecta el
+    dongle, prueba armónicos con sondas, captura en el mejor y reconstruye.
   - Armónicos: calcula frecuencias de emanación según el modo de video.
   - Reconstrucción: convierte una captura IQ en imagen.
   - Prueba sintética: valida el flujo sin hardware.
@@ -29,6 +30,8 @@ from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import armonicos as arm
+import tempest_auto as auto
+import tempest_live as live
 import tempest_recon as tr
 import yagi
 
@@ -44,6 +47,12 @@ DEFAULT_SETTINGS = {
     "duration_s": 20,
     "marauder_port": "",
     "marauder_baud": 115200,
+    "auto_probe_seconds": 1.0,
+    "auto_max_harmonics": 6,
+    "auto_reconstruct": True,
+    "auto_keep_probes": False,
+    "auto_force_weak": False,
+    "live_frames": 45,
 }
 
 
@@ -79,6 +88,8 @@ class CapturaPanel(PanelBase):
         super().__init__(master, app)
         s = app.settings
         self.proc = None
+        self.auto_running = False
+        self.auto_cancel = threading.Event()
         self.start_time = None
         self.duration = tk.DoubleVar(value=s["duration_s"])
 
@@ -123,6 +134,9 @@ class CapturaPanel(PanelBase):
         self.btn_start.grid(row=5, column=1, pady=12, sticky="w")
         self.btn_stop = ttk.Button(self, text="■ Detener", command=self.stop, state="disabled")
         self.btn_stop.grid(row=5, column=2, pady=12, sticky="w")
+        self.btn_auto = ttk.Button(self, text="⚡ Automatizar captura",
+                                   command=self.start_auto)
+        self.btn_auto.grid(row=5, column=3, pady=12, sticky="w")
 
         self.progress = ttk.Progressbar(self, maximum=100)
         self.progress.grid(row=6, column=0, columnspan=4, sticky="we")
@@ -134,6 +148,39 @@ class CapturaPanel(PanelBase):
                              "contraste en pantalla durante la captura.",
                   wraplength=560, foreground="#555").grid(
             row=8, column=0, columnspan=4, sticky="w", pady=4)
+
+        auto_frame = ttk.LabelFrame(
+            self, text="Automatización: dongle → armónicos → captura → reconstrucción",
+            padding=8)
+        auto_frame.grid(row=9, column=0, columnspan=4, sticky="we", pady=8)
+        self.dongle_status = ttk.Label(auto_frame, text="Dongle: sin detectar todavía")
+        self.dongle_status.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.btn_detect = ttk.Button(auto_frame, text="🔍 Detectar dongle",
+                                     command=self.detect_dongle)
+        self.btn_detect.grid(row=0, column=3, sticky="e")
+        ttk.Label(auto_frame, text="Sonda por armónico (s):").grid(
+            row=1, column=0, sticky="e", pady=4)
+        self.auto_probe = tk.DoubleVar(value=s["auto_probe_seconds"])
+        ttk.Spinbox(auto_frame, from_=0.3, to=10, increment=0.5,
+                    textvariable=self.auto_probe, width=7).grid(row=1, column=1, sticky="w")
+        ttk.Label(auto_frame, text="Armónicos a probar:").grid(
+            row=1, column=2, sticky="e")
+        self.auto_max = tk.IntVar(value=s["auto_max_harmonics"])
+        ttk.Spinbox(auto_frame, from_=1, to=12, textvariable=self.auto_max,
+                    width=7).grid(row=1, column=3, sticky="w")
+        self.auto_recon = tk.BooleanVar(value=s["auto_reconstruct"])
+        ttk.Checkbutton(auto_frame, text="Reconstruir al terminar",
+                        variable=self.auto_recon).grid(row=2, column=0, columnspan=2, sticky="w")
+        self.auto_keep = tk.BooleanVar(value=s["auto_keep_probes"])
+        ttk.Checkbutton(auto_frame, text="Conservar sondas IQ",
+                        variable=self.auto_keep).grid(row=2, column=2, sticky="w")
+        self.auto_force = tk.BooleanVar(value=s["auto_force_weak"])
+        ttk.Checkbutton(auto_frame, text="Continuar aunque la señal sea débil",
+                        variable=self.auto_force).grid(row=3, column=0, columnspan=3, sticky="w")
+        self.auto_status = ttk.Label(auto_frame, text="", foreground="#555",
+                                     wraplength=560)
+        self.auto_status.grid(row=4, column=0, columnspan=4, sticky="w", pady=4)
+        auto_frame.columnconfigure(0, weight=1)
 
         self.columnconfigure(1, weight=1)
         self.refresh_harmonics()
@@ -175,7 +222,12 @@ class CapturaPanel(PanelBase):
             self.outfile.set(ruta)
 
     def start(self):
-        if self.proc is not None:
+        if self.proc is not None or self.auto_running:
+            return
+        vivo = self.app.panels.get("live")
+        if vivo is not None and vivo.running:
+            messagebox.showwarning("Captura", "El en vivo está usando el "
+                                              "dongle; detenlo primero.")
             return
         path = self.app.settings["rtl_sdr_path"]
         freq_hz = int(self.freq.get() * 1e6)
@@ -191,6 +243,7 @@ class CapturaPanel(PanelBase):
             return
         self.start_time = time.time()
         self.btn_start.config(state="disabled")
+        self.btn_auto.config(state="disabled")
         self.btn_stop.config(state="normal")
         threading.Thread(target=self._watch, args=(self.outfile.get(),), daemon=True).start()
         self._tick()
@@ -209,14 +262,151 @@ class CapturaPanel(PanelBase):
             self.after(200, self._tick)
 
     def stop(self):
+        if self.auto_running:
+            self.auto_cancel.set()
+            self.auto_status.config(text="Cancelando automatización…")
+            self.log("Cancelación de automatización solicitada.")
         if self.proc is not None:
             self.proc.terminate()
             self.log("Captura detenida por el usuario.")
+
+    def detect_dongle(self):
+        self.btn_detect.config(state="disabled")
+        self.dongle_status.config(text="Dongle: detectando…")
+        path = self.app.settings["rtl_sdr_path"]
+        fs, gain = self.fs.get(), self.gain.get()
+
+        def work():
+            info = auto.detectar_dongle(path, fs=fs, gain=gain)
+            self.app.queue.put(("dongle_status", info))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _adoptar_fallback(self, info):
+        """Si el rtl_sdr bueno fue el fallback, se guarda como ruta oficial."""
+        if info.get("fallback_desde") and info.get("binario"):
+            self.app.settings["rtl_sdr_path"] = info["binario"]
+            save_settings(self.app.settings)
+            admin = self.app.panels.get("admin")
+            if admin is not None:
+                admin.rtl_path.set(info["binario"])
+            self.check_tool()
+            self.log(f"⚠ {info['fallback_desde']} está roto (biblioteca "
+                     f"desparejada); ruta guardada: {info['binario']}")
+
+    def on_dongle_status(self, info):
+        self.btn_detect.config(state="normal")
+        self._adoptar_fallback(info)
+        if info.get("disponible"):
+            nombre = (info.get("dispositivos") or ["RTL-SDR"])[0]
+            extra = f" · {info['sintonizador']}" if info.get("sintonizador") else ""
+            self.dongle_status.config(
+                text=f"Dongle: ✓ {nombre} ({info.get('metodo')}){extra}")
+            self.log(f"Dongle detectado: {nombre}{extra}")
+        else:
+            self.dongle_status.config(
+                text=f"Dongle: ✗ {info.get('error') or 'no disponible'}")
+            self.log("Dongle no disponible: " + (info.get("error") or ""))
+
+    def start_auto(self):
+        if self.proc is not None or self.auto_running:
+            return
+        vivo = self.app.panels.get("live")
+        if vivo is not None and vivo.running:
+            messagebox.showwarning("Automatización", "El en vivo está "
+                                                     "usando el dongle; "
+                                                     "detenlo primero.")
+            return
+        # Valores Tk leídos en el hilo principal.
+        try:
+            cfg = auto.ConfigAuto(
+                mode=self.mode.get(),
+                rtl_sdr_path=self.app.settings["rtl_sdr_path"],
+                fs=int(self.fs.get()), gain=int(self.gain.get()),
+                duration_s=float(self.duration.get()),
+                probe_seconds=float(self.auto_probe.get()),
+                max_harmonics=int(self.auto_max.get()),
+                output_dir=self.app.settings["output_dir"],
+                frames=int(self.app.panels["recon"].frames.get()),
+                invert=bool(self.app.panels["recon"].invert.get()),
+                reconstruct=bool(self.auto_recon.get()),
+                keep_probes=bool(self.auto_keep.get()),
+                force_weak=bool(self.auto_force.get()))
+            auto._validar(cfg)
+        except Exception as exc:  # noqa: BLE001 - valores del formulario
+            messagebox.showerror("Automatización", str(exc))
+            return
+        self.auto_running = True
+        self.auto_cancel = threading.Event()
+        self.btn_start.config(state="disabled")
+        self.btn_auto.config(state="disabled")
+        self.btn_detect.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.progress["value"] = 0
+        self.auto_status.config(text="Iniciando automatización…")
+        self.log("⚡ Automatización: dongle → sondas por armónico → "
+                 "captura larga → reconstrucción.")
+        cancel = self.auto_cancel
+
+        def work():
+            try:
+                resultado = auto.ejecutar_auto(
+                    cfg,
+                    log=lambda m: self.app.queue.put(("log", m)),
+                    progreso=lambda p, m: self.app.queue.put(
+                        ("auto_progress", (p, m))),
+                    cancel=cancel)
+                self.app.queue.put(("auto_done", (resultado, "")))
+            except Exception as exc:  # noqa: BLE001 - se reporta al usuario
+                self.app.queue.put(("auto_done", (None, str(exc))))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_auto_progress(self, payload):
+        pct, msg = payload
+        self.progress["value"] = pct
+        self.auto_status.config(text=msg)
+
+    def on_auto_done(self, payload):
+        resultado, error = payload
+        self.auto_running = False
+        self.btn_start.config(state="normal")
+        self.btn_auto.config(state="normal")
+        self.btn_detect.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        if error or resultado is None:
+            self.auto_status.config(text=f"Automatización detenida: {error}")
+            self.log(f"Automatización detenida: {error}")
+            return
+        self.progress["value"] = 100
+        if resultado.elegido is not None:
+            self.freq.set(round(resultado.elegido.freq_mhz, 3))
+            self.dongle_status.config(
+                text="Dongle: ✓ " + ((resultado.dongle.get("dispositivos")
+                                       or ["RTL-SDR"])[0]))
+        self._adoptar_fallback(resultado.dongle)
+        self.outfile.set(resultado.iq_path)
+        recon = self.app.panels["recon"]
+        recon.set_iq(resultado.iq_path)
+        recon.mode.set(self.mode.get())
+        recon.fs.set(self.fs.get())
+        if resultado.png_path:
+            recon.out.set(resultado.png_path)
+            self.auto_status.config(
+                text=f"✓ Completo: {resultado.png_path} · sesión en "
+                     f"{resultado.sesion_dir}")
+            self.app.show_panel("recon")
+            recon.show_preview(resultado.png_path)
+        else:
+            self.auto_status.config(
+                text=f"✓ Captura lista: {resultado.iq_path} · sesión en "
+                     f"{resultado.sesion_dir}")
 
     def on_done(self, ruta):
         self.proc = None
         self.progress["value"] = 100
         self.btn_start.config(state="normal")
+        self.btn_auto.config(state="normal")
         self.btn_stop.config(state="disabled")
         tam = os.path.getsize(ruta) if os.path.isfile(ruta) else 0
         self.log(f"Captura terminada: {ruta} ({tam/1e6:.1f} MB). "
@@ -284,6 +474,160 @@ class ArmonicosPanel(PanelBase):
         mhz = self.rows[idx][1]
         self.app.panels["captura"].set_freq_mhz(mhz)
         self.app.show_panel("captura")
+
+
+class LivePanel(PanelBase):
+    """Reconstrucción en vivo: video continuo desde el flujo IQ."""
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        s = app.settings
+        self.sesion = None
+        self._photo = None
+        self._ultima_img = None
+        self._tiempos_frame = []
+        ttk.Label(self, text="Reconstrucción en vivo (video continuo)",
+                  font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        ttk.Label(self, text="Modo de video:").grid(row=1, column=0, sticky="e")
+        self.mode = ttk.Combobox(self, values=sorted(tr.MODOS),
+                                 state="readonly", width=18)
+        self.mode.set(s["mode"])
+        self.mode.grid(row=1, column=1, sticky="w")
+        ttk.Label(self, text="Frecuencia (MHz):").grid(row=1, column=2, sticky="e")
+        self.freq = tk.DoubleVar(value=s["freq_mhz"])
+        ttk.Entry(self, textvariable=self.freq, width=12).grid(
+            row=1, column=3, sticky="w")
+
+        ttk.Label(self, text="Ganancia (dB):").grid(row=2, column=0, sticky="e", pady=4)
+        self.gain = tk.IntVar(value=s["gain"])
+        ttk.Spinbox(self, from_=0, to=50, textvariable=self.gain, width=8).grid(
+            row=2, column=1, sticky="w")
+        ttk.Label(self, text="Cuadros/imagen:").grid(row=2, column=2, sticky="e")
+        self.frames = tk.IntVar(value=s.get("live_frames", 45))
+        ttk.Spinbox(self, from_=5, to=240, textvariable=self.frames, width=8).grid(
+            row=2, column=3, sticky="w")
+
+        self.auto_harmonic = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self, text="Buscar mejor armónico al arrancar",
+                        variable=self.auto_harmonic).grid(
+            row=3, column=1, sticky="w")
+        self.invert = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="Invertir contraste",
+                        variable=self.invert).grid(row=3, column=2, sticky="w")
+        self.force_weak = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="Continuar aunque sea débil",
+                        variable=self.force_weak).grid(row=3, column=3, sticky="w")
+
+        self.btn_start = ttk.Button(self, text="▶ Iniciar en vivo",
+                                    command=self.start)
+        self.btn_start.grid(row=4, column=1, pady=10, sticky="w")
+        self.btn_stop = ttk.Button(self, text="■ Detener", command=self.stop,
+                                   state="disabled")
+        self.btn_stop.grid(row=4, column=2, pady=10, sticky="w")
+        self.btn_snap = ttk.Button(self, text="📸 Guardar foto",
+                                   command=self.snapshot, state="disabled")
+        self.btn_snap.grid(row=4, column=3, pady=10, sticky="w")
+
+        self.status = ttk.Label(self, text="Detenido. Al iniciar: detecta el "
+                                           "dongle, busca el armónico y el "
+                                           "video corre continuo.",
+                                foreground="#555", wraplength=620)
+        self.status.grid(row=5, column=0, columnspan=4, sticky="w")
+        self.preview = ttk.Label(self, text="(sin señal todavía)",
+                                 anchor="center", relief="groove")
+        self.preview.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=6)
+        self.rowconfigure(6, weight=1)
+        self.columnconfigure(1, weight=1)
+
+    @property
+    def running(self):
+        return self.sesion is not None
+
+    def start(self):
+        if self.sesion is not None:
+            return
+        captura = self.app.panels.get("captura")
+        if captura is not None and (captura.proc is not None
+                                    or captura.auto_running):
+            messagebox.showwarning(
+                "En vivo", "Hay una captura en curso usando el dongle; "
+                           "detenla primero.")
+            return
+        try:
+            cfg = live.ConfigLive(
+                mode=self.mode.get(),
+                rtl_sdr_path=self.app.settings["rtl_sdr_path"],
+                fs=int(captura.fs.get()) if captura else self.app.settings["fs"],
+                gain=int(self.gain.get()), freq_mhz=float(self.freq.get()),
+                auto_harmonic=bool(self.auto_harmonic.get()),
+                frames=int(self.frames.get()),
+                invert=bool(self.invert.get()),
+                force_weak=bool(self.force_weak.get()))
+        except Exception as exc:  # noqa: BLE001 - formulario
+            messagebox.showerror("En vivo", str(exc))
+            return
+        self._tiempos_frame = []
+        self.sesion = live.SesionLive(
+            cfg,
+            on_frame=lambda img, stats: self.app.queue.put(
+                ("live_frame", (img, stats))),
+            on_status=lambda m: self.app.queue.put(("live_status", m)),
+            on_error=lambda m: self.app.queue.put(("live_error", m)))
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.status.config(text="Arrancando…")
+        self.sesion.start()
+
+    def stop(self):
+        if self.sesion is not None:
+            self.sesion.stop()
+            self.sesion = None
+        self.btn_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        self.status.config(text="Detenido.")
+
+    def on_status(self, msg):
+        self.status.config(text=msg)
+        self.log(msg)
+
+    def on_error(self, msg):
+        self.stop()
+        self.status.config(text=f"En vivo detenido: {msg}")
+        self.log(f"En vivo detenido: {msg}")
+
+    def show_frame(self, payload):
+        from PIL import Image, ImageTk
+        img, stats = payload
+        self._ultima_img = img
+        ahora = time.time()
+        self._tiempos_frame = [t for t in self._tiempos_frame
+                               if ahora - t < 5] + [ahora]
+        fps = len(self._tiempos_frame) / 5.0
+        im = Image.fromarray(img, mode="L")
+        escala = max(1, 720 // max(1, im.width))
+        im = im.resize((im.width * escala, 460), Image.NEAREST)
+        self._photo = ImageTk.PhotoImage(im)
+        self.preview.config(image=self._photo, text="")
+        self.btn_snap.config(state="normal")
+        self.status.config(
+            text=f"● EN VIVO {stats.get('freq_mhz', 0):.2f} MHz · "
+                 f"{fps:.1f} imágenes/s · {stats['cuadros']} cuadros · "
+                 f"~{stats['ancho_efectivo']} px efectivos · "
+                 f"imagen {stats['imagen']}")
+
+    def snapshot(self):
+        if self._ultima_img is None:
+            return
+        from PIL import Image
+        carpeta = self.app.settings["output_dir"]
+        os.makedirs(carpeta, exist_ok=True)
+        ruta = os.path.join(
+            carpeta, time.strftime("tempest-live-%Y%m%d-%H%M%S.png"))
+        Image.fromarray(self._ultima_img, mode="L").save(ruta)
+        self.log(f"Foto del en vivo guardada: {ruta}")
+        self.status.config(text=f"Foto guardada: {ruta}")
 
 
 class ReconPanel(PanelBase):
@@ -881,6 +1225,7 @@ class YagiPanel(PanelBase):
 class TempestPanel(tk.Tk):
     MODULES = [
         ("captura", "📡  Captura", CapturaPanel),
+        ("live", "📺  En vivo", LivePanel),
         ("armonicos", "🎚  Armónicos", ArmonicosPanel),
         ("yagi", "📐  Calculadora Yagi", YagiPanel),
         ("recon", "🖼  Reconstrucción", ReconPanel),
@@ -954,6 +1299,18 @@ class TempestPanel(tk.Tk):
                     self.log(payload)
                 elif kind == "capture_done":
                     self.panels["captura"].on_done(payload)
+                elif kind == "dongle_status":
+                    self.panels["captura"].on_dongle_status(payload)
+                elif kind == "auto_progress":
+                    self.panels["captura"].on_auto_progress(payload)
+                elif kind == "auto_done":
+                    self.panels["captura"].on_auto_done(payload)
+                elif kind == "live_frame":
+                    self.panels["live"].show_frame(payload)
+                elif kind == "live_status":
+                    self.panels["live"].on_status(payload)
+                elif kind == "live_error":
+                    self.panels["live"].on_error(payload)
                 elif kind == "preview":
                     panel_key, ruta = payload
                     self.panels[panel_key].show_preview(ruta)
@@ -968,12 +1325,20 @@ class TempestPanel(tk.Tk):
         self.after(100, self._drain_queue)
 
     def _on_close(self):
+        self.panels["captura"].auto_cancel.set()
+        self.panels["live"].stop()
         self.panels["marauder"].disconnect()
         s = self.settings
         cap = self.panels["captura"]
         s["mode"] = cap.mode.get()
         s["freq_mhz"] = cap.freq.get()
         s["duration_s"] = cap.duration.get()
+        s["auto_probe_seconds"] = cap.auto_probe.get()
+        s["auto_max_harmonics"] = cap.auto_max.get()
+        s["auto_reconstruct"] = cap.auto_recon.get()
+        s["auto_keep_probes"] = cap.auto_keep.get()
+        s["auto_force_weak"] = cap.auto_force.get()
+        s["live_frames"] = self.panels["live"].frames.get()
         save_settings(s)
         self.destroy()
 

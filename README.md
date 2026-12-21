@@ -25,7 +25,11 @@ python3 tempest_panel.py
 ```
 
 - **📡 Captura** — modo de video, armónico, frecuencia, ganancia, duración y
-  archivo IQ; inicia/detiene `rtl_sdr` con barra de progreso.
+  archivo IQ; inicia/detiene `rtl_sdr` con barra de progreso. Con
+  **⚡ Automatizar captura** hace todo el flujo solo (ver abajo).
+- **📺 En vivo** — reconstrucción continua tipo video desde el flujo IQ:
+  detecta el dongle, busca el mejor armónico y la imagen se actualiza sola
+  (~2 imágenes/s) mientras la pantalla cambia; foto con 📸.
 - **🎚 Armónicos** — calcula las frecuencias según resolución/refresco o
   reloj de píxel directo; doble clic en una fila la envía a Captura.
 - **📐 Calculadora Yagi** — tabla de cortes y posiciones según frecuencia y
@@ -41,7 +45,63 @@ python3 tempest_panel.py
 En Ubuntu, si falta Tkinter: `sudo apt install python3-tk`. En Windows viene
 con el instalador oficial de Python.
 
-## Procedimiento (línea de comandos)
+## Automatización completa (un clic / un comando)
+
+En el panel, botón **⚡ Automatizar captura**; o por terminal:
+
+```
+python3 tempest_auto.py --mode 1920x1080@60 --duration 20
+python3 tempest_auto.py --detect-only     # solo verifica el dongle
+```
+
+El flujo automático:
+
+1. **Detecta el dongle** antes de capturar (`rtl_test` si está junto a
+   `rtl_sdr` o en el PATH; si no, una microcaptura de verificación). Si no
+   hay dongle, o está ocupado por SDR++/GQRX, se detiene con el motivo.
+   El botón **🔍 Detectar dongle** hace solo esta comprobación. Si el
+   `rtl_sdr` configurado ni arranca —típico: `undefined symbol:
+   rtlsdr_set_dithering` en `/usr/local/bin` por biblioteca desparejada—
+   cae automáticamente al de `/usr/bin` y guarda esa ruta como oficial.
+2. **Calcula los armónicos** del modo y descarta los que caen en bandas
+   ruidosas (FM, TV UHF, celular); el fundamental queda de último recurso.
+3. **Sonda corta en cada armónico** (1 s por defecto) y puntúa cada una
+   buscando la raya espectral de la tasa de línea en la señal demodulada:
+   ruido blanco ≈ 10 dB, emanación débil ≥ 16 dB.
+4. **Captura larga en el mejor armónico.** Si todos puntúan débil
+   (< 13 dB) se detiene antes de gastar la captura larga y te dice qué
+   ajustar (antena al cable HDMI, imagen quieta de alto contraste), salvo
+   que actives «continuar aunque la señal sea débil».
+5. **Reconstruye la imagen** y la muestra en el panel Reconstrucción.
+
+Cada corrida crea su carpeta `tempest-auto-<fecha>/` en la carpeta de
+salida con la captura IQ, el PNG y `sesion.json` (dongle, puntaje de cada
+armónico, elegido y parámetros). Nunca sobrescribe sesiones anteriores.
+Las sondas IQ se borran al puntuarlas salvo que marques conservarlas.
+«■ Detener» cancela en cualquier paso. Opciones: `--probe-seconds`,
+`--max-harmonics`, `--gain`, `--fs`, `--frames`, `--invert`, `--no-recon`,
+`--keep-probes`, `--force-weak`, `--device`.
+
+## En vivo (video continuo)
+
+Módulo **📺 En vivo** del panel, o:
+
+```
+python3 tempest_live.py --mode 1920x1080@60
+python3 tempest_live.py --synthetic --seconds 30   # sin hardware
+```
+
+`rtl_sdr` entrega IQ en flujo continuo y cada ~0.4 s se reconstruye la
+imagen desde la ventana deslizante de los últimos 2 s. No son imágenes
+sueltas: la pantalla se mueve en el panel. **Cuadros/imagen** manda en el
+compromiso: 45 por defecto (menos ruido, algo de estela); baja a 10–20
+para más viveza con más ruido. Al arrancar detecta el dongle (con el
+mismo fallback `/usr/local/bin` → `/usr/bin`) y, si está marcado, barre
+los armónicos con sondas y sintoniza solo el mejor. La resolución
+horizontal sigue siendo la del RTL-SDR (~31 px efectivos a 1080p): se ve
+la estructura y el texto enorme moviéndose, no texto normal.
+
+## Procedimiento manual (línea de comandos)
 
 1. **Identifica el modo de tu monitor** (resolución y refresco exactos).
    Los modos con reloj de píxel bajo reconstruyen mejor: a 1024x768@60 hay
@@ -101,6 +161,11 @@ con el instalador oficial de Python.
 ## Archivos
 
 - `tempest_panel.py` — panel Tkinter con los seis módulos (incl. Marauder ESP32) y administración.
+- `tempest_auto.py` — automatización completa: detección de dongle, sondas
+  por armónico con puntuación, captura en el mejor y reconstrucción.
+- `tempest_live.py` — reconstrucción en vivo continua desde el flujo IQ.
+- `tests/test_tempest_auto.py` — pruebas sin hardware
+  (`python3 -m unittest discover -s tests -v`, incluye el en vivo).
 - `tempest_recon.py` — demodulación AM, estimación de tasa de línea por FFT,
   alineación por cuadro y reconstrucción (también usable por CLI).
 - `armonicos.py` — frecuencias armónicas del reloj de píxel dentro del rango
